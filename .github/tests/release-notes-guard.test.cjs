@@ -80,12 +80,16 @@ test('C++ policy omits support-only changes and keeps shipped/build inputs visib
     '.github/RELEASE_NOTES.md', '.github/labeler.yml', '.github/scripts/release-notes-guard.cjs',
     '.github/tests/release-notes-guard.test.cjs', '.github/package.json', '.github/package-lock.json',
     'docs/a/b.md', 'README.md', 'tests/core_test.cpp', 'test/docker-compose.yml',
-    'scripts/release/SIGNING.md', '.gitignore', '.editorconfig'].map(name => file(name));
+    'scripts/release/SIGNING.md', '.gitignore', '.editorconfig',
+    '.github/workflows/release-publish.yml', '.github/workflows/release.yml',
+    '.github/workflows/release-dry-run.yml', '.github/release.yml', '.github/unknown.yml',
+    '.github/scripts/publish.cjs', '.github/.hidden', 'THIRD_PARTY_NOTICES.md',
+    'scripts/release/test_signing.py', 'scripts/release/test_guard.py',
+    'scripts/release/test_blockers.py', 'licenserc.toml', 'license-header.txt'].map(name => file(name));
   assert.equal((await guard.snapshot(fixture({files}).github, repo, 172)).omit, true);
   for (const name of ['src/client.cpp', 'include/client.h', 'CMakeLists.txt', 'cmake/config.cmake.in',
-    'VERSION', 'Makefile', 'scripts/release/lifecycle.py', '.github/workflows/release.yml',
-    '.github/workflows/release-dry-run.yml', '.github/release.yml', '.github/unknown.yml',
-    '.github/scripts/publish.cjs', 'LICENSE', 'unknown.txt']) {
+    'VERSION', 'Makefile', 'scripts/release/lifecycle.py', 'scripts/release/signing.py',
+    'LICENSE', 'unknown.txt']) {
     assert.equal((await guard.snapshot(fixture({files: [...files, file(name)]}).github, repo, 172)).omit, false, name);
   }
 });
