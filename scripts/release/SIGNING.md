@@ -207,6 +207,84 @@ is compromised, stop releases and use the offline revocation certificate; fix th
 exposure before resuming. Do not rerun publication after a partial release without
 following the repository's recovery instructions.
 
+## Release App and tag creation policy
+
+A dedicated organization-owned GitHub App publishes real releases. Install it on
+this repository only, with **Contents: write**, **Issues: read** and
+**Pull requests: read**. Keep **Administration** unset: the publisher must not be
+able to modify the tag policies. Store its private key as
+`RELEASE_APP_PRIVATE_KEY` in the protected `release` environment. Set the
+`RELEASE_APP_ID` environment variable in GitHub's environment **Variables** to the
+App's numeric **App ID**, not its installation ID or client ID. Retain the existing
+GPG signing secrets; the GitHub App identity authenticates publication and does
+not replace the pinned OpenPGP signing identity.
+
+After environment approval, the real workflow creates a short-lived installation
+token scoped to this repository and those three permissions. Checkout uses that
+token for the atomic Git push, and release API calls use the same identity.
+`GITHUB_TOKEN` remains read-only. Dry runs use no App credentials. The token action
+revokes its token at job completion.
+
+Repository administrators must install a **second, creation-only** ruleset before
+the first real release. Keep `Immutable release tags` (ruleset `25740501`) active
+and unchanged: it prevents updates and deletion of every `v*` tag, with **no
+bypass actors**, including the release App. The new creation ruleset must be
+active for `refs/tags/v*`, have no exclusions, contain only the `creation` rule,
+and grant `always` bypass only to the configured App. Do not add administrator,
+maintainer, team, user, deploy-key or other App bypasses. Keeping the policies
+separate prevents a creation bypass from permitting tag replacement or deletion.
+
+Generate and inspect the creation policy locally, substituting the App ID:
+
+```sh
+python3 scripts/release/tag_rules.py generate --app-id 123456 > release-tag-creation.json
+```
+
+An administrator then installs that reviewed JSON using the repository's ruleset
+settings, or the following explicit administration command. This changes remote
+settings; neither the generator nor the release workflow runs it automatically.
+
+```sh
+gh api --method POST repos/scylladb/alternator-client-cpp/rulesets \
+    --input release-tag-creation.json
+python3 scripts/release/tag_rules.py check \
+    --repo scylladb/alternator-client-cpp --app-id 123456
+```
+
+Run the check with administrator credentials that can read the full ruleset
+configuration. [GitHub omits bypass actors without ruleset-write access](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset);
+an omitted actor list fails this administrator check. It prints the verified
+`creation` and `immutable` IDs. Save them as protected `release` environment
+variables `RELEASE_TAG_CREATION_RULESET_ID` and
+`RELEASE_TAG_IMMUTABLE_RULESET_ID`, respectively. Re-run the full administrator
+check after every policy or App change. Record the reviewed configuration and
+readback with the release rollout evidence.
+
+The real workflow checks the pinned rulesets after approval, immediately before
+the atomic push, and immediately before draft publication. It requires active,
+separate creation and update/deletion rules covering every `v*` tag without
+exclusions. Missing IDs, policies, or API responses stop publication. These
+runtime checks deliberately use `--metadata-only`: the publishing token cannot
+see hidden bypass actors and cannot establish that their configuration has not
+drifted. Visible bypass lists, when returned, must still match the full policy.
+Administrator readback remains a prerequisite; do not grant the publisher
+Administration permissions just to expose actor lists. GitHub enforces the actual
+rules at push time, so direct tag creation by ordinary maintainers and
+`GITHUB_TOKEN` is rejected once the creation policy is installed correctly.
+
+Before closing the release-blocker issue, complete App/secret/variable setup,
+install and read back both policies, and record a successful unsigned dry run.
+Verify denial of direct maintainer tag creation in a disposable test repository
+with the same policies; do not use a production version tag as a probe. Merging
+this code does not install repository settings or prove those rollout steps.
+
+For emergency publication, use the protected release workflow with its blocker
+checks. If the App is unavailable, stop and repair the App installation or rotate
+its protected key. If exceptional manual recovery is necessary, administrators
+must explicitly authorize and audit a temporary **creation-only** policy change,
+recheck blockers, and restore and read back the policy immediately afterward.
+Never relax the separate update/deletion policy or recreate an existing tag.
+
 ## Deployment protection and rollout
 
 The `release` environment must allow branch `main` only, require approval from
@@ -220,7 +298,7 @@ administration read access, which the workflow's `contents: write` token lacks.
 Administrators must keep it enabled; the publisher checks the resulting release's
 immutable status and stops for manual inspection if that confirmation fails.
 
-Settings were updated and read back on 2026-11-05: release immutability is
+Historical settings readback on 2026-11-05: release immutability is
 `enabled=true`; deployment branch policy ID `63996649` permits only branch `main`
 (the former `v*` deployment policy was removed). Drivers team ID `8797733` remains
 the reviewer, `prevent_self_review=false` and `can_admins_bypass=false`. The

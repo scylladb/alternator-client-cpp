@@ -79,22 +79,45 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
+    env:
+      RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
+      RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
+      RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
     permissions:
-      contents: write
+      contents: read
       issues: read
       pull-requests: read
     steps:
+      - name: Create repository-scoped release App token
+        id: release-token
+        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-issues: read
+          permission-pull-requests: read
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
+          token: ${{ steps.release-token.outputs.token }}
+      - name: Verify release-tag protections after approval
+        env:
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+        run: |
+          python3 scripts/release/tag_rules.py check \
+            --repo "$GITHUB_REPOSITORY" --app-id "$RELEASE_APP_ID" --metadata-only \
+            --creation-ruleset-id "$RELEASE_TAG_CREATION_RULESET_ID" \
+            --immutable-ruleset-id "$RELEASE_TAG_IMMUTABLE_RULESET_ID"
       - name: Check blockers after approval
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
         run: python3 scripts/release/check_blockers.py --repo "$GITHUB_REPOSITORY"
       - name: Prepare signed release
         uses: ./.github/actions/release-prepare
         with:
+          github-token: ${{ steps.release-token.outputs.token }}
           baseline: ${{ needs.validate.outputs.baseline }}
           release-version: ${{ needs.validate.outputs.version }}
           tree: ${{ needs.validate.outputs.tree }}
@@ -109,7 +132,7 @@ jobs:
           retention-days: 7
       - name: Atomically push and publish verified draft
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ steps.release-token.outputs.token }}
         run: |
           python3 "$RUNNER_TEMP/release-tools/lifecycle.py" publish \
             --output "$RUNNER_TEMP/release-recovery"
