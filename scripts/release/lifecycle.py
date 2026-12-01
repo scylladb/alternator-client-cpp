@@ -127,7 +127,16 @@ def plan_release(override="", baseline=None):
     source = git("show", baseline + ":VERSION").decode().removesuffix("\n")
     numeric = source.removesuffix("-SNAPSHOT")
     minimum = version(numeric)
-    selected = override or numeric
+    # The dispatch UI accepts a v-prefixed input; CMake
+    # and source archive versions remain numeric. Keep numeric internal callers.
+    if override:
+        selected = override.removeprefix("v")
+    else:
+        stable = [tuple(map(int, match.groups())) for tag in git("tag", "--list").decode().splitlines()
+                  if (match := re.fullmatch("v" + STABLE, tag))]
+        require(bool(stable), "Cannot select the next patch: no stable root version tag exists; provide release-version")
+        major, minor, patch = max(stable)
+        selected = f"{major}.{minor}.{patch + 1}"
     require(version(selected) >= minimum, "Release version is below VERSION")
     require(not git("for-each-ref", "--format=%(refname)", "refs/tags/v" + selected).strip(),
             "Release tag already exists locally")
@@ -187,6 +196,27 @@ def prepare(plan, output):
     write_json(output / "manifest.json", manifest)
     signing.sign_files([output / "manifest.json"], os.environ)
     return identity
+
+
+def preview(plan, output):
+    """Package the validated unsigned tree without signing, refs or publication."""
+    validate_plan(plan)
+    require(not any(os.environ.get(name) for name in (
+        "RELEASE_GPG_PRIVATE_KEY", "RELEASE_GPG_PRIVATE_KEY_FILE", "RELEASE_GPG_PASSPHRASE",
+        "RELEASE_GPG_PASSPHRASE_FILE", "GPG_PRIVATE_KEY", "GPG_PASSPHRASE")),
+        "Preview must run without signing credentials")
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    archives = package(plan["tree"], plan["version"], output)
+    (output / "SHA256SUMS").write_text("".join(f"{digest(path)}  {path.name}\n" for path in archives))
+    write_json(output / "plan.json", plan)
+    summary = (f"Unsigned release preview: **{plan['tag']}**\n\n"
+               f"Baseline: `{plan['baseline']}`\n\nRelease tree: `{plan['tree']}`\n\n"
+               "No signing credentials used; no refs or releases published.\n")
+    (output / "SUMMARY.md").write_text(summary)
+    if os.environ.get("GITHUB_STEP_SUMMARY"):
+        with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
+            stream.write(summary)
 
 
 def prepare_signed(plan, output, repository):
@@ -371,11 +401,11 @@ def require_remote(identity):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     stages = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("plan", "materialize", "recheck", "prepare", "verify", "publish"):
+    for operation in ("plan", "materialize", "recheck", "preview", "prepare", "verify", "publish"):
         stage = stages.add_parser(operation)
-        if operation in ("plan", "materialize", "recheck", "prepare"):
+        if operation in ("plan", "materialize", "recheck", "preview", "prepare"):
             stage.add_argument("--plan", required=True)
-        if operation in ("prepare", "verify", "publish"):
+        if operation in ("preview", "prepare", "verify", "publish"):
             stage.add_argument("--output", required=True)
         if operation in ("plan", "recheck", "prepare", "publish"):
             stage.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "scylladb/alternator-client-cpp"))
@@ -394,12 +424,14 @@ def main():
             write_json(args.plan, plan)
             for key in ("baseline", "version", "tree"):
                 print(f"{key}={plan[key]}")
-        elif args.operation in ("materialize", "recheck", "prepare"):
+        elif args.operation in ("materialize", "recheck", "preview", "prepare"):
             plan = read_plan(args.plan)
             if args.operation == "materialize":
                 require(oid("HEAD") == plan["baseline"] and not git("status", "--porcelain").strip(),
                         "Materialization requires a clean baseline checkout and an external plan")
                 git("read-tree", "--reset", "-u", plan["tree"])
+            elif args.operation == "preview":
+                preview(plan, args.output)
             elif args.operation == "recheck":
                 available(plan, args.repo)
             else:

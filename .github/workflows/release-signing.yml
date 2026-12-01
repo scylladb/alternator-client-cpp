@@ -15,10 +15,10 @@
 name: Release signing
 on:
   pull_request:
-    paths: ['scripts/release/**', '.github/workflows/*release*', '.github/actions/**', 'Makefile', 'VERSION', 'CMakeLists.txt', 'cmake/**']
+    paths: ['scripts/release/**', '.github/workflows/*release*', '.github/actions/**', 'Makefile', 'VERSION', 'CMakeLists.txt', 'cmake/**', '.github/labeler.yml', '.github/release.yml', '.github/scripts/**', '.github/tests/**', '.github/package*.json']
   push:
     branches: [main]
-    paths: ['scripts/release/**', '.github/workflows/*release*', '.github/actions/**', 'Makefile', 'VERSION', 'CMakeLists.txt', 'cmake/**']
+    paths: ['scripts/release/**', '.github/workflows/*release*', '.github/actions/**', 'Makefile', 'VERSION', 'CMakeLists.txt', 'cmake/**', '.github/labeler.yml', '.github/release.yml', '.github/scripts/**', '.github/tests/**', '.github/package*.json']
 permissions:
   contents: read
 jobs:
@@ -27,4 +27,4 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-      - run: make test-release-signing
+      - run: make test-release-signing test-release-notes
