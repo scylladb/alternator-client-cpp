@@ -76,6 +76,7 @@ public:
     // Reset server errors after discovery contact without advancing routing recovery.
     void ReportDiscoverySuccess(const Url& node);
     std::vector<Url> ProbeDownNodes(const DownProbe& probe);
+    std::vector<Url> ProbeDownCandidates(const DownProbe& probe, const std::vector<Url>& candidates);
 
 private:
     [[nodiscard]] std::vector<Url> GetNodesByState(NodeHealthState state) const;
