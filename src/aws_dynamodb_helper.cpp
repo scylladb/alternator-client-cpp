@@ -359,16 +359,76 @@ HeaderOptimizationPolicy BuildHeaderOptimizationPolicy(const Config& config) {
     return {true, NormalizeHeaderAllowlist(headers)};
 }
 
+bool AddSignedHeaders(const Aws::String& authorization, std::set<std::string>& allowed_headers) {
+    std::string_view remaining(authorization.data(), authorization.size());
+    const auto scheme_end = remaining.find(' ');
+    const auto scheme = remaining.substr(0, scheme_end);
+    if (scheme_end == std::string_view::npos ||
+        (scheme != "AWS4-HMAC-SHA256" && scheme != "AWS4-ECDSA-P256-SHA256")) {
+        return false;
+    }
+    remaining.remove_prefix(scheme_end + 1);
+    bool found = false;
+    while (!remaining.empty()) {
+        const auto comma = remaining.find(',');
+        auto field = remaining.substr(0, comma);
+        while (!field.empty() && (field.front() == ' ' || field.front() == '\t')) {
+            field.remove_prefix(1);
+        }
+        while (!field.empty() && (field.back() == ' ' || field.back() == '\t')) {
+            field.remove_suffix(1);
+        }
+        constexpr std::string_view prefix = "SignedHeaders=";
+        if (field.substr(0, prefix.size()) == prefix) {
+            if (found) {
+                return false;
+            }
+            found = true;
+            field.remove_prefix(prefix.size());
+            do {
+                const auto semicolon = field.find(';');
+                const auto name = field.substr(0, semicolon);
+                if (name.empty() || !std::all_of(name.begin(), name.end(), [](unsigned char ch) {
+                    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                        (ch >= '0' && ch <= '9') || std::string_view("!#$%&'*+-.^_`|~").find(ch) != std::string_view::npos;
+                })) {
+                    return false;
+                }
+                allowed_headers.insert(detail::ToLowerAscii(std::string(name)));
+                if (semicolon == std::string_view::npos) {
+                    break;
+                }
+                field.remove_prefix(semicolon + 1);
+            } while (true);
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        remaining.remove_prefix(comma + 1);
+    }
+    return found;
+}
+
 void OptimizeRequestHeaders(const std::shared_ptr<Aws::Http::HttpRequest>& request,
                             const HeaderOptimizationPolicy& policy) {
     if (!request || !policy.enabled) {
         return;
     }
 
+    auto allowed_headers = policy.allowed_headers;
+    if (request->HasHeader("authorization")) {
+        // An unrecognized or malformed authorization value cannot safely tell us
+        // which headers may be removed. Leave such requests unchanged.
+        if (!AddSignedHeaders(request->GetHeaderValue("authorization"), allowed_headers)) {
+            return;
+        }
+        allowed_headers.insert("authorization");
+    }
+
     const auto headers = request->GetHeaders();
     for (const auto& header : headers) {
         const auto header_name = detail::ToLowerAscii(std::string(header.first.c_str()));
-        if (policy.allowed_headers.find(header_name) == policy.allowed_headers.end()) {
+        if (allowed_headers.find(header_name) == allowed_headers.end()) {
             request->DeleteHeader(header.first.c_str());
         }
     }
