@@ -73,6 +73,8 @@ public:
     void AddNode(const Url& node);
     void RemoveNode(const Url& node);
     void ReportNodeResult(const Url& node, NodeHealthObservation observation);
+    // Reset server errors after discovery contact without advancing routing recovery.
+    void ReportDiscoverySuccess(const Url& node);
     std::vector<Url> ProbeDownNodes(const DownProbe& probe);
 
 private:

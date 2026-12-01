@@ -273,7 +273,7 @@ TEST(AlternatorLiveNodes, IPv6LiteralDiscoversIPv6NodeRecords) {
     EXPECT_EQ(discovered[0].ToString(), "https://[2001:db8::20]:8043");
 }
 
-TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedNodes) {
+TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedsAndLearnedPeers) {
     Config cfg;
     cfg.routing_scope = NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
@@ -283,10 +283,10 @@ TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedNodes) {
         EXPECT_EQ(url.path, "/localnodes");
         EXPECT_EQ(url.query, "");
         requested_hosts.push_back(url.host);
-        if (url.host == "seed-dc1.local") {
+        if (url.host == "seed-dc1.local" || url.host == "dc1-node1.local" || url.host == "dc1-node2.local") {
             return HttpResponse{200, "[\"dc1-node1.local\",\"dc1-node2.local\"]"};
         }
-        if (url.host == "seed-dc2.local") {
+        if (url.host == "seed-dc2.local" || url.host == "dc2-node1.local" || url.host == "dc2-node2.local") {
             return HttpResponse{200, "[\"dc2-node1.local\",\"dc2-node2.local\"]"};
         }
         return HttpResponse{500, ""};
@@ -303,9 +303,201 @@ TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedNodes) {
                   "dc2-node1.local",
                   "dc2-node2.local",
               }));
-    EXPECT_EQ(requested_hosts.size(), 4U);
+    EXPECT_EQ(requested_hosts.size(), 8U);
     EXPECT_EQ(std::count(requested_hosts.begin(), requested_hosts.end(), "seed-dc1.local"), 2);
     EXPECT_EQ(std::count(requested_hosts.begin(), requested_hosts.end(), "seed-dc2.local"), 2);
+    for (const auto& peer : Hosts(nodes.GetNodes())) {
+        EXPECT_EQ(std::count(requested_hosts.begin(), requested_hosts.end(), peer), 1);
+    }
+}
+
+TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesLearnedPeersAfterSeedFailures) {
+    for (const bool fail_all_seeds : {false, true}) {
+        SCOPED_TRACE(fail_all_seeds ? "all seeds fail" : "one seed fails");
+        Config cfg;
+        cfg.routing_scope = NewClusterScope();
+        cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+
+        bool seeds_failed = false;
+        std::vector<std::string> requested_hosts;
+        auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+            EXPECT_EQ(url.path, "/localnodes");
+            EXPECT_TRUE(url.query.empty());
+            requested_hosts.push_back(url.host);
+            if (seeds_failed && (url.host == "seed-dc1.local" ||
+                                 (fail_all_seeds && url.host == "seed-dc2.local"))) {
+                throw std::runtime_error("seed unavailable");
+            }
+            if (url.host == "seed-dc1.local" || url.host == "peer-dc1.local") {
+                return HttpResponse{200, "[\"peer-dc1.local\"]"};
+            }
+            if (url.host == "seed-dc2.local" || url.host == "peer-dc2.local") {
+                return HttpResponse{200, "[\"peer-dc2.local\"]"};
+            }
+            throw std::runtime_error("unexpected discovery endpoint");
+        });
+
+        AlternatorLiveNodes nodes({"seed-dc1.local", "seed-dc2.local"}, cfg, http);
+        nodes.UpdateLiveNodes();
+        const std::vector<std::string> expected_peers{"peer-dc1.local", "peer-dc2.local"};
+        ASSERT_EQ(Hosts(nodes.GetNodes()), expected_peers);
+
+        seeds_failed = true;
+        requested_hosts.clear();
+        EXPECT_NO_THROW(nodes.UpdateLiveNodes());
+        EXPECT_EQ(Hosts(nodes.GetNodes()), expected_peers);
+        EXPECT_EQ(Hosts(nodes.GetActiveNodes()), expected_peers);
+        for (const auto& peer : expected_peers) {
+            EXPECT_EQ(std::count(requested_hosts.begin(), requested_hosts.end(), peer), 1);
+        }
+    }
+}
+
+TEST(AlternatorLiveNodes, ClusterScopeDeduplicatesSeedsAndLearnedPeers) {
+    Config cfg;
+    cfg.routing_scope = NewClusterScope();
+    cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+
+    int requests = 0;
+    auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+        EXPECT_EQ(url.host, "node1.local");
+        ++requests;
+        return HttpResponse{200, "[\"node1.local\"]"};
+    });
+
+    AlternatorLiveNodes nodes({"node1.local"}, cfg, http);
+    nodes.UpdateLiveNodes();
+    nodes.UpdateLiveNodes();
+    EXPECT_EQ(requests, 2);
+}
+
+TEST(AlternatorLiveNodes, ClusterRefreshKeepsDownLearnedPeersForDiscovery) {
+    Config cfg;
+    cfg.routing_scope = NewClusterScope();
+    cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+    cfg.node_health.quarantine_success_threshold = 3;
+
+    bool seed_failed = false;
+    auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+        if (seed_failed && url.host == "seed-dc2.local") {
+            throw std::runtime_error("seed unavailable");
+        }
+        if (url.host == "seed-dc1.local" || url.host == "peer-dc1.local") {
+            return HttpResponse{200, "[\"peer-dc1.local\"]"};
+        }
+        return HttpResponse{200, "[\"peer-dc2.local\"]"};
+    });
+
+    AlternatorLiveNodes nodes({"seed-dc1.local", "seed-dc2.local"}, cfg, http);
+    nodes.UpdateLiveNodes();
+    Url recovering("http", "peer-dc2.local", 8080);
+    nodes.ReportNodeResult(recovering, NodeHealthObservation::ConnectionFailure);
+    ASSERT_EQ(nodes.GetDownNodes(), std::vector<Url>({recovering}));
+
+    seed_failed = true;
+    nodes.UpdateLiveNodes();
+
+    EXPECT_EQ(Hosts(nodes.GetNodes()), std::vector<std::string>({"peer-dc1.local", "peer-dc2.local"}));
+    EXPECT_EQ(Hosts(nodes.GetActiveNodes()), std::vector<std::string>({"peer-dc1.local"}));
+    EXPECT_EQ(nodes.GetQuarantinedNodes(), std::vector<Url>({recovering}));
+}
+
+TEST(AlternatorLiveNodes, ClusterRefreshPreservesQuarantineTrafficSampling) {
+    Config cfg;
+    cfg.routing_scope = NewClusterScope();
+    cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+    cfg.node_health.quarantine_success_threshold = 3;
+    cfg.node_health.quarantine_traffic_interval = 2;
+
+    auto http = std::make_shared<FakeHttpClient>([](const Url&) {
+        return HttpResponse{200, "[\"active.local\",\"recovering.local\"]"};
+    });
+
+    AlternatorLiveNodes nodes({"seed.local"}, cfg, http);
+    nodes.UpdateLiveNodes();
+    Url active("http", "active.local", 8080);
+    Url recovering("http", "recovering.local", 8080);
+    nodes.ReportNodeResult(recovering, NodeHealthObservation::ConnectionFailure);
+    nodes.ProbeDownNodes();
+    ASSERT_EQ(nodes.GetQuarantinedNodes(), std::vector<Url>({recovering}));
+
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        SCOPED_TRACE(attempt);
+        auto node = nodes.NextNode();
+        EXPECT_EQ(node, attempt % 2 == 0 ? active : recovering);
+        nodes.ReportNodeResult(node, NodeHealthObservation::Success);
+        nodes.UpdateLiveNodes();
+    }
+
+    EXPECT_TRUE(nodes.GetQuarantinedNodes().empty());
+    EXPECT_EQ(Hosts(nodes.GetActiveNodes()), std::vector<std::string>({"active.local", "recovering.local"}));
+}
+
+TEST(AlternatorLiveNodes, ClusterDiscoveryErrorsDoNotPromoteQuarantinedPeers) {
+    for (const auto& error : {HttpResponse{403, ""}, HttpResponse{200, "invalid JSON"}}) {
+        SCOPED_TRACE(error.status_code);
+        Config cfg;
+        cfg.routing_scope = NewClusterScope();
+        cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+        cfg.node_health.quarantine_success_threshold = 3;
+
+        bool fail_discovery = false;
+        int quarantined_requests = 0;
+        auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+            if (fail_discovery && url.host == "recovering.local") {
+                ++quarantined_requests;
+                return error;
+            }
+            return HttpResponse{200, "[\"active.local\",\"recovering.local\"]"};
+        });
+
+        AlternatorLiveNodes nodes({"seed.local"}, cfg, http);
+        nodes.UpdateLiveNodes();
+        Url recovering("http", "recovering.local", 8080);
+        nodes.ReportNodeResult(recovering, NodeHealthObservation::ConnectionFailure);
+        nodes.ProbeDownNodes();
+        ASSERT_EQ(nodes.GetQuarantinedNodes(), std::vector<Url>({recovering}));
+
+        fail_discovery = true;
+        nodes.UpdateLiveNodes();
+        nodes.UpdateLiveNodes();
+
+        EXPECT_EQ(quarantined_requests, 2);
+        EXPECT_EQ(nodes.GetQuarantinedNodes(), std::vector<Url>({recovering}));
+        EXPECT_EQ(Hosts(nodes.GetActiveNodes()), std::vector<std::string>({"active.local"}));
+    }
+}
+
+TEST(AlternatorLiveNodes, ClusterDiscoveryReachabilityResetsServerErrorStreaks) {
+    for (const auto& reachable : {
+             HttpResponse{403, ""},
+             HttpResponse{200, "invalid JSON"},
+             HttpResponse{200, "[\"node1.local\",\"node2.local\"]"},
+             HttpResponse{200, "[]"},
+         }) {
+        SCOPED_TRACE(reachable.status_code);
+        SCOPED_TRACE(reachable.body);
+        Config cfg;
+        cfg.routing_scope = NewClusterScope();
+        cfg.nodes_list_update_period = std::chrono::milliseconds{0};
+        cfg.node_health.consecutive_server_error_threshold = 2;
+
+        int requests = 0;
+        auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+            if (url.host == "node1.local") {
+                return ++requests == 2 ? reachable : HttpResponse{500, ""};
+            }
+            return HttpResponse{200, "[\"node1.local\",\"node2.local\"]"};
+        });
+
+        AlternatorLiveNodes nodes({"node1.local", "node2.local"}, cfg, http);
+        nodes.UpdateLiveNodes();
+        nodes.UpdateLiveNodes();
+        nodes.UpdateLiveNodes();
+
+        EXPECT_TRUE(nodes.GetDownNodes().empty());
+        EXPECT_EQ(Hosts(nodes.GetActiveNodes()), std::vector<std::string>({"node1.local", "node2.local"}));
+    }
 }
 
 TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyRejectsWrongDatacenter) {

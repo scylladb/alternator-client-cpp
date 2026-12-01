@@ -397,6 +397,9 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const RoutingScope& scope
         auto endpoint = node.WithPathAndQuery("/localnodes", scope.LocalNodesQuery());
         try {
             auto nodes = GetNodesFromEndpoint(endpoint);
+            if (cluster_scope) {
+                health_store_->ReportDiscoverySuccess(node);
+            }
             if (nodes.empty()) {
                 continue;
             }
@@ -405,12 +408,20 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const RoutingScope& scope
             }
             discovered.insert(discovered.end(), nodes.begin(), nodes.end());
         } catch (const HttpStatusError& error) {
-            ReportNodeResult(
-                node,
-                error.status_code >= 500 ? NodeHealthObservation::ServerError : NodeHealthObservation::Success);
+            if (cluster_scope && error.status_code < 500) {
+                health_store_->ReportDiscoverySuccess(node);
+            } else {
+                ReportNodeResult(
+                    node,
+                    error.status_code >= 500 ? NodeHealthObservation::ServerError : NodeHealthObservation::Success);
+            }
             last_error = std::current_exception();
         } catch (const InvalidHttpResponseError&) {
-            ReportNodeResult(node, NodeHealthObservation::Success);
+            if (cluster_scope) {
+                health_store_->ReportDiscoverySuccess(node);
+            } else {
+                ReportNodeResult(node, NodeHealthObservation::Success);
+            }
             last_error = std::current_exception();
         } catch (...) {
             ReportNodeResult(node, NodeHealthObservation::ConnectionFailure);
@@ -429,7 +440,9 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const RoutingScope& scope
 
 std::vector<Url> AlternatorLiveNodes::GetDiscoveryNodesForScope(const RoutingScope& scope) const {
     if (scope.IsCluster()) {
-        return initial_nodes_;
+        auto candidates = initial_nodes_;
+        AppendUniqueNodes(candidates, GetNodes());
+        return SortAndDedupeNodes(std::move(candidates));
     }
     return GetQueryPlanNodes();
 }
