@@ -10,18 +10,24 @@ reviewed `main` revision; if remote `main` advances, start validation again.
 `VERSION` initially contains `0.1.0-SNAPSHOT`. CMake uses its numeric `X.Y.Z`
 portion for project and installed-package compatibility. The existing public
 version macro and user agent use the complete value, including `-SNAPSHOT`.
-The optional `release-version` input must be stable `X.Y.Z`, without leading
-zeroes, at least the numeric `VERSION`, and unused by any local/remote tag or
-GitHub release. The credentialed real release job also rejects existing drafts.
-Read-only validation and dry-run tokens cannot list drafts, so their success does
-not establish that no draft exists. Without an override, use numeric `VERSION`.
+Both workflows expose an optional `release-version` string input, for example
+`v1.1.0`; leaving it empty selects the next patch after the
+highest stable root `vX.Y.Z` tag (module and prerelease tags are ignored). Before
+the first stable tag, supply an explicit `release-version`; empty input fails
+closed.
+Explicit numeric `X.Y.Z` remains accepted by the local helpers. Versions must
+have no leading zeroes, be at least numeric `VERSION`, and be unused by local or
+remote tags and GitHub releases. The credentialed real release also rejects
+drafts. Read-only validation cannot list drafts, so success does not establish
+that no draft exists.
 
-The real workflow accepts `skip-tests` (default `false`). This skips only project
-unit and integration execution. Helper tests, the AWS and core builds, warning
-checks, license checks, archive verification, installation and downstream core/AWS
-CMake consumer builds always run. The dry run has no skip input and runs every
-check. Both workflows run validation without production signing credentials and
-with read-only permissions, then request protected `release` environment approval.
+Both workflows always run project unit and integration tests, helper tests,
+AWS and core builds, warning and license checks, archive verification,
+installation, and downstream core/AWS CMake consumer builds. Workflow-level
+`repository-release` concurrency serializes complete real and preview runs with
+`cancel-in-progress: false`. Real release validation uses read-only permissions
+and no production signing credentials, then requests protected `release`
+environment approval. Dry runs require neither production secrets nor approval.
 
 Validation preserves launch-revision helpers before selecting source. It constructs
 an unsigned release tree whose only change is `VERSION=X.Y.Z`, runs checks in an
@@ -31,8 +37,7 @@ before validation, after validation, after approval, before the atomic push and
 immediately before publishing the draft. Pagination and API errors fail closed.
 Dry runs skip blocker checks.
 
-After approval, a fresh runner reconstructs that same tree. A shared release
-concurrency group serializes both workflows with `cancel-in-progress: false`.
+After approval, a fresh runner reconstructs that same tree.
 Only trusted launch helpers run in the credentialed job; no source build commands,
 selected-source hooks, executables or caches run there. Preparation creates:
 
@@ -65,22 +70,26 @@ It creates a new GitHub **draft** with generated notes, uploads all six assets,
 checks names, states, sizes and server SHA-256 digests, rechecks blockers and refs,
 and publishes the draft. It requires immutable publication. This follows
 [GitHub's draft-first release sequence](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).
-Dry runs perform the same signed preparation, packaging and public
-verification, retaining the same artifacts without pushing refs or creating a
-GitHub release. No registries, Sonatype credentials or notifications are involved.
+Dry runs package the validated unsigned tree as `.tar.gz` and `.zip`, verify
+the complete tracked contents and `VERSION`, and retain both archives,
+`SHA256SUMS`, `plan.json` and `SUMMARY.md` as `release-preview-ATTEMPT`.
+No signing session, commits, tags, remote refs or GitHub releases are created.
+Preview logs are sanitized using the same guard as real validation. No registries,
+Sonatype credentials or notifications are involved. Generated real release notes
+use the [path-based classification policy](../../.github/RELEASE_NOTES.md).
 
 ## Workflow stages and public verification
 
 New releases and dry runs are supported through GitHub Actions only. Dispatch
 **Release** or **Release dry run** from `main` and use the workflow inputs to select
-a version and, for real releases, whether to skip project tests.
+a version. Tests always run for both workflows.
 
 `lifecycle.py` exposes the internal stages used by the workflow actions:
-`plan`, `materialize`, `recheck`, `prepare`, `verify` and `publish`. Each stage
+`plan`, `materialize`, `recheck`, `preview`, `prepare`, `verify` and `publish`. Each stage
 accepts only its own arguments and requires explicit plan or recovery paths.
 The plan stage takes an explicit baseline and optional version override; the
 preparation action reconstructs and checks the validated tree before signing.
-The workflows gate preparation and publication on protected environment approval.
+The real workflow gates signed preparation and publication on protected environment approval.
 
 Public verification remains available without a publisher account or secrets:
 
@@ -217,12 +226,12 @@ Settings were updated and read back on 2026-11-05: release immutability is
 the reviewer, `prevent_self_review=false` and `can_admins_bypass=false`. The
 separate immutable-tag ruleset ID `25740501` was preserved without modification.
 
-After merge and settings updates, dispatch **Release dry run** from `main`, obtain
-real environment approval, download the seven-day artifact and inspect the signed
-manifest, exact history, archives, checksums, public signatures and sanitized logs.
+After merge, dispatch **Release dry run** from `main`, download the seven-day
+unsigned preview artifact and inspect its plan, archives, checksums and sanitized
+logs. Production signing is exercised only by the protected real release job.
 Confirm remote refs/releases are unchanged. Record the run URL before the first
-real release. Local tests and API readback do not establish that an approved dry
-run has occurred. Do not retire old secret copies until that rehearsal succeeds.
+real release. Local tests and API readback do not establish that a dry run has
+occurred. Do not retire old secret copies until that rehearsal succeeds.
 
 Release actors and reviewed launch revisions remain trusted. An authorized actor
 who modifies the workflow or runs an old workflow can bypass its internal policy;

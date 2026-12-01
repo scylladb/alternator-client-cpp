@@ -89,3 +89,8 @@ clean:
 .PHONY: test-release-signing
 test-release-signing:
 	PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts/release -p 'test_*.py' -v
+
+.PHONY: test-release-notes
+test-release-notes:
+	npm ci --ignore-scripts --prefix .github
+	node --test .github/tests/*.test.cjs

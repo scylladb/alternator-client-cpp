@@ -11,3 +11,4 @@ test/scylla/db.key
 *.dll
 *.exe
 __pycache__/
+node_modules/

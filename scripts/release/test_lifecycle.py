@@ -144,7 +144,7 @@ class LifecycleTests(unittest.TestCase):
                      "-c", "commit.gpgsign=false", "commit", "-qm", "Source"])
         os.environ["GITHUB_ACTIONS"] = "true"
         os.environ["GITHUB_REF"] = "refs/heads/main"
-        return lifecycle.plan_release()
+        return lifecycle.plan_release(value.removesuffix("-SNAPSHOT"))
 
     def remote(self, directory, baseline):
         remote = directory / "remote.git"
@@ -166,6 +166,7 @@ class LifecycleTests(unittest.TestCase):
             plan = self.source("1.2.9-SNAPSHOT")
             self.assertEqual(plan["version"], "1.2.9")
             self.assertEqual(lifecycle.plan_release("1.2.10")["version"], "1.2.10")
+            self.assertEqual(lifecycle.plan_release("v1.2.10")["version"], "1.2.10")
             self.assertEqual(lifecycle.plan_release("2.0.0")["version"], "2.0.0")
             for value in ("1.2.8", "1.2.9-rc.1", "1.2.09"):
                 with self.assertRaises(lifecycle.ReleaseError):
@@ -177,12 +178,49 @@ class LifecycleTests(unittest.TestCase):
                 with self.assertRaises(lifecycle.ReleaseError):
                     lifecycle.plan_release()
             lifecycle.git("-c", "tag.gpgSign=false", "tag", "v1.2.9")
+            self.assertEqual(lifecycle.plan_release()["version"], "1.2.10")
             with self.assertRaises(lifecycle.ReleaseError):
-                lifecycle.plan_release()
+                lifecycle.plan_release("v1.2.9")
 
-    def test_stable_version_file_defaults(self):
+    def test_empty_version_increments_highest_stable_root_tag(self):
+        with self.repository():
+            self.source("1.2.9-SNAPSHOT")
+            for tag in ("v1.2.8", "v1.2.7", "v1.3.0-rc.1", "module/v9.0.0"):
+                lifecycle.git("-c", "tag.gpgSign=false", "tag", tag)
+            self.assertEqual(lifecycle.plan_release()["version"], "1.2.9")
+            lifecycle.git("-c", "tag.gpgSign=false", "tag", "v1.3.0")
+            self.assertEqual(lifecycle.plan_release()["version"], "1.3.1")
+
+    def test_unsigned_preview_packages_validated_tree_without_git_or_remote_changes(self):
+        with self.repository() as directory:
+            plan = self.source()
+            self.remote(directory, plan["baseline"])
+            before = lifecycle.git("show-ref")
+            output = directory / "preview"
+            safe = {k: v for k, v in os.environ.items() if not k.startswith(("RELEASE_GPG_", "GPG_"))}
+            with patch.dict(os.environ, safe, clear=True), patch.object(signing, "signing_session") as session:
+                lifecycle.preview(plan, output)
+                session.assert_not_called()
+            self.assertEqual(lifecycle.git("show-ref"), before)
+            self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": plan["baseline"]})
+            self.assertEqual({p.name for p in output.iterdir()}, {
+                "alternator-client-cpp-0.1.0.tar.gz", "alternator-client-cpp-0.1.0.zip",
+                "SHA256SUMS", "SUMMARY.md", "plan.json"})
+            self.assertEqual(json.loads((output / "plan.json").read_text()), plan)
+            for archive in output.glob("alternator-client-cpp-*"):
+                lifecycle.verify_archive(archive, plan["tree"], plan["version"])
+            self.assertEqual(lifecycle.git("status", "--porcelain"), b"")
+            with patch.dict(os.environ, {"RELEASE_GPG_PASSPHRASE": "secret"}):
+                with self.assertRaisesRegex(lifecycle.ReleaseError, "without signing credentials"):
+                    lifecycle.preview(plan, directory / "bad-preview")
+            self.assertFalse((directory / "bad-preview").exists())
+
+    def test_initial_release_requires_explicit_version_until_stable_tag_exists(self):
         with self.repository():
             self.assertEqual(self.source("4.5.6")["version"], "4.5.6")
+            with self.assertRaisesRegex(lifecycle.ReleaseError, "no stable root version tag"):
+                lifecycle.plan_release()
+            self.assertEqual(lifecycle.plan_release("v4.5.6")["version"], "4.5.6")
 
     def test_signed_preparation_exact_history_and_six_assets(self):
         with self.repository() as directory:
@@ -415,30 +453,36 @@ class ValidationTests(unittest.TestCase):
                 validate.validate("plan.json")
             child.assert_not_called()
 
-    def test_workflows_share_actions_and_gate_remote_changes_on_recovery(self):
+    def test_workflows_share_dispatch_inputs_and_keep_preview_unprivileged(self):
         for dry in (False, True):
             workflow = (ROOT / (".github/workflows/release" + ("-dry-run" if dry else "") + ".yml")).read_text()
+            inputs = workflow.split("permissions:", 1)[0]
+            self.assertNotIn("skip-tests:", inputs)
             self.assertNotIn("target-tag", workflow)
             self.assertNotIn("  push:", workflow)
-            validation, release = workflow.split("  release:\n", 1)
-            self.assertNotIn("secrets.", validation)
-            self.assertNotIn("environment: release", validation)
-            self.assertIn("    needs: validate", release)
-            self.assertIn("    environment: release", release)
-            self.assertIn("      cancel-in-progress: false", release)
-            self.assertIn("group: alternator-client-cpp-release", release)
-            self.assertIn("uses: ./.github/actions/release-validate", validation)
-            self.assertIn("uses: ./.github/actions/release-prepare", release)
-            self.assertNotIn("actions/cache", release)
+            self.assertIn("        default: ''", inputs)
+            self.assertIn("        required: false", inputs)
+            self.assertIn("        type: string", inputs)
+            operation = "preview" if dry else "release"
+            self.assertIn(f"description: 'Version to {operation}, e.g. v1.1.0; leave empty for the next patch'", inputs)
+            self.assertIn("concurrency:\n  group: repository-release\n  cancel-in-progress: false", workflow)
+            self.assertIn("          skip-tests: 'false'", workflow)
             if dry:
-                self.assertNotIn("skip-tests:", workflow.split("permissions:", 1)[0])
-                self.assertNotIn("lifecycle.py\" publish", release)
-                self.assertIn("          skip-tests: 'false'", validation)
-                self.assertIn("      contents: read", release)
+                self.assertNotIn("secrets.", workflow)
+                self.assertNotIn("environment: release", workflow)
+                self.assertNotIn("release-prepare", workflow)
+                self.assertIn('lifecycle.py" preview', workflow)
+                self.assertNotIn('lifecycle.py" publish', workflow)
             else:
+                validation, release = workflow.split("  release:\n", 1)
+                self.assertNotIn("secrets.", validation)
+                self.assertNotIn("environment: release", validation)
+                self.assertIn("    needs: validate", release)
+                self.assertIn("    environment: release", release)
+                self.assertIn("uses: ./.github/actions/release-prepare", release)
                 self.assertLess(release.index("Retain exact recovery"), release.index("Atomically push"))
-                self.assertIn("Check blockers before validation", validation)
-                self.assertIn("Check blockers after validation", validation)
+                for stage in ("before validation", "after validation"):
+                    self.assertIn("Check blockers " + stage, validation)
                 self.assertIn("Check blockers after approval", release)
 
 

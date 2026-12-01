@@ -17,19 +17,21 @@ on:
   workflow_dispatch:
     inputs:
       release-version:
-        description: Optional stable X.Y.Z override (defaults to VERSION without -SNAPSHOT)
+        description: 'Version to release, e.g. v1.1.0; leave empty for the next patch'
         required: false
         type: string
-      skip-tests:
-        description: Skip project unit/integration tests only
-        type: boolean
-        default: false
+        default: ''
 permissions:
   contents: read
   issues: read
   pull-requests: read
+concurrency:
+  group: repository-release
+  cancel-in-progress: false
+
 jobs:
   validate:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -58,7 +60,7 @@ jobs:
         uses: ./.github/actions/release-validate
         with:
           release-version: ${{ inputs.release-version }}
-          skip-tests: ${{ inputs.skip-tests }}
+          skip-tests: 'false'
       - name: Check blockers after validation
         env:
           GH_TOKEN: ${{ github.token }}
@@ -72,13 +74,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
   release:
+    if: github.ref == 'refs/heads/main' && needs.validate.result == 'success'
     needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
-    concurrency:
-      group: alternator-client-cpp-release
-      cancel-in-progress: false
     permissions:
       contents: write
       issues: read
