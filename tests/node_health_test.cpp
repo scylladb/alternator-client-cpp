@@ -78,6 +78,31 @@ TEST(NodeHealthStore, DownNodeSuccessMovesToQuarantine) {
     EXPECT_EQ(store.GetNodeStatus(node)->consecutive_successes, 1U);
 }
 
+TEST(NodeHealthStore, DiscoverySuccessResetsErrorsWithoutAdvancingRecovery) {
+    Url node("http", "node1.local", 8080);
+    NodeHealthStoreConfig cfg;
+    cfg.consecutive_server_error_threshold = 2;
+    cfg.quarantine_success_threshold = 2;
+    NodeHealthStore store(cfg, {node});
+
+    store.ReportNodeResult(node, NodeHealthObservation::ServerError);
+    store.ReportDiscoverySuccess(node);
+    store.ReportNodeResult(node, NodeHealthObservation::ServerError);
+    EXPECT_EQ(store.GetActiveNodes(), std::vector<Url>({node}));
+
+    store.ReportNodeResult(node, NodeHealthObservation::ConnectionFailure);
+    store.ReportDiscoverySuccess(node);
+    EXPECT_EQ(store.GetDownNodes(), std::vector<Url>({node}));
+
+    store.ReportNodeResult(node, NodeHealthObservation::Success);
+    store.ReportDiscoverySuccess(node);
+    store.ReportDiscoverySuccess(node);
+    EXPECT_EQ(store.GetQuarantinedNodes(), std::vector<Url>({node}));
+
+    store.ReportNodeResult(node, NodeHealthObservation::Success);
+    EXPECT_EQ(store.GetActiveNodes(), std::vector<Url>({node}));
+}
+
 TEST(NodeHealthStore, QuarantinePromotesToActiveAfterConfiguredSuccesses) {
     Url node("http", "node1.local", 8080);
     NodeHealthStoreConfig cfg;

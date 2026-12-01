@@ -78,10 +78,11 @@ nodes.UpdateLiveNodes();
 auto next = nodes.NextNode();
 ```
 
-For cluster-wide routing, the client queries bare `/localnodes` on every configured initial node and merges
-the returned node lists. Some ScyllaDB versions return only the contacted node's datacenter from
-`/localnodes`, even with cluster scope. In multi-datacenter deployments, configure at least one working
-initial node from every datacenter that should receive traffic:
+For cluster-wide routing, the client queries bare `/localnodes` on the deduplicated union of configured
+initial nodes and learned peers, then merges the returned node lists. Learned peers let
+discovery continue when initial nodes fail. Some ScyllaDB versions return only the contacted node's
+datacenter from `/localnodes`, even with cluster scope. To discover every intended datacenter initially,
+configure at least one working initial node from each:
 
 ```cpp
 AlternatorLiveNodes nodes({
@@ -90,6 +91,13 @@ AlternatorLiveNodes nodes({
     "dc3-node.example.com",
 }, cfg);
 ```
+
+This legacy API cannot discover a datacenter absent from both the configured initial nodes and learned
+peers. If a datacenter disappears from the live node list entirely, discovering it again requires a
+reachable configured initial node in that datacenter. Each cluster refresh queries all distinct
+configured initial nodes and learned peers, including nodes marked down for request routing. Discovery
+uses one topology snapshot and does not consume the quarantined-node sampling interval used by normal
+routing. Discovery responses do not promote quarantined nodes to active routing.
 
 ## AWS SDK for C++ Usage
 
@@ -459,7 +467,7 @@ auto batch_plan = helper.NewBatchWriteQueryPlan({
 
 - `/localnodes` discovery with cluster, datacenter, and rack scopes.
 - Scope fallback chains such as rack -> datacenter -> cluster.
-- Cluster scope merge across configured initial nodes.
+- Cluster scope merge across configured initial nodes and learned peers.
 - Active and idle `/localnodes` refresh cadence.
 - Reused libcurl discovery HTTP connections with an opt-out switch.
 - TLS session cache enable/disable, cache size, and timeout configuration for HTTPS discovery.

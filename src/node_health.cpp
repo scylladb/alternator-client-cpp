@@ -134,6 +134,19 @@ void NodeHealthStore::ReportNodeResult(const Url& node, NodeHealthObservation ob
     it->second.updated = std::chrono::steady_clock::now();
 }
 
+void NodeHealthStore::ReportDiscoverySuccess(const Url& node) {
+    if (config_.disabled) {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto it = statuses_.find(node);
+    if (it != statuses_.end()) {
+        it->second.consecutive_server_errors = 0;
+        it->second.updated = std::chrono::steady_clock::now();
+    }
+}
+
 std::vector<Url> NodeHealthStore::ProbeDownNodes(const DownProbe& probe) {
     if (config_.disabled || !probe) {
         return {};
