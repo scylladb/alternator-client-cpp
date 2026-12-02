@@ -23,7 +23,6 @@ on:
         default: ''
 permissions:
   contents: read
-  actions: read
   issues: read
   pull-requests: read
 concurrency:
@@ -31,116 +30,62 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
+  candidate:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      AWS_SDK_CPP_VERSION: 1.11.844
-      AWS_SDK_CPP_INSTALL_DIR: ${{ github.workspace }}/.deps/aws-sdk-cpp
-      CMAKE_PREFIX_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp
-      LD_LIBRARY_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp/lib:${{ github.workspace }}/.deps/aws-sdk-cpp/lib64
-    outputs:
-      baseline: ${{ steps.validation.outputs.baseline }}
-      version: ${{ steps.validation.outputs.version }}
-      tree: ${{ steps.validation.outputs.tree }}
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require main dispatch
-        run: test "$GITHUB_REF" = refs/heads/main
-      - name: Verify deployment protections before validation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/readiness.py environment --repo "$GITHUB_REPOSITORY"
-      - name: Check blockers before validation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 scripts/release/check_blockers.py --repo "$GITHUB_REPOSITORY"
-      - name: Validate planned release
-        id: validation
-        uses: ./.github/actions/release-validate
-        with:
-          release-version: ${{ inputs.release-version }}
-          skip-tests: 'false'
-      - name: Check blockers after validation
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: python3 "$RUNNER_TEMP/release-tools/check_blockers.py" --repo "$GITHUB_REPOSITORY"
-      - name: Upload sanitized validation logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-validation-logs
-          path: ${{ runner.temp }}/release-logs/**/*.log
-          if-no-files-found: ignore
-          retention-days: 7
+    uses: ./.github/workflows/release-candidate.yml
+    with:
+      release-version: ${{ inputs.release-version }}
+      check-blockers: true
   release:
-    if: github.ref == 'refs/heads/main' && needs.validate.result == 'success'
-    needs: validate
+    name: Approve, sign, and publish tested source
+    needs: candidate
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: release
-    env:
-      RELEASE_APP_ID: ${{ vars.RELEASE_APP_ID }}
-      RELEASE_TAG_CREATION_RULESET_ID: ${{ vars.RELEASE_TAG_CREATION_RULESET_ID }}
-      RELEASE_TAG_IMMUTABLE_RULESET_ID: ${{ vars.RELEASE_TAG_IMMUTABLE_RULESET_ID }}
     permissions:
-      contents: read
-      actions: read
+      contents: write
       issues: read
       pull-requests: read
     steps:
-      - name: Create repository-scoped release App token
-        id: release-token
-        uses: actions/create-github-app-token@fee1f7d63c2ff003460e3d139729b119787bc349 # v2
-        with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-          permission-contents: write
-          permission-issues: read
-          permission-pull-requests: read
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           ref: ${{ github.sha }}
           fetch-depth: 0
-          token: ${{ steps.release-token.outputs.token }}
-      - name: Verify release-tag protections after approval
-        env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
-        run: |
-          python3 scripts/release/tag_rules.py check \
-            --repo "$GITHUB_REPOSITORY" --app-id "$RELEASE_APP_ID" --metadata-only \
-            --creation-ruleset-id "$RELEASE_TAG_CREATION_RULESET_ID" \
-            --immutable-ruleset-id "$RELEASE_TAG_IMMUTABLE_RULESET_ID"
+      - name: Download tested candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.candidate.outputs.artifact }}
+          path: ${{ runner.temp }}/release-candidate
+      - name: Download successful test evidence
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.candidate.outputs.evidence }}
+          path: ${{ runner.temp }}/release-evidence
       - name: Check blockers after approval
         env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
+          GH_TOKEN: ${{ github.token }}
         run: python3 scripts/release/check_blockers.py --repo "$GITHUB_REPOSITORY"
-      - name: Prepare signed release
+      - name: Prepare signed release from tested bytes
         uses: ./.github/actions/release-prepare
         with:
-          github-token: ${{ steps.release-token.outputs.token }}
-          readiness-token: ${{ github.token }}
-          baseline: ${{ needs.validate.outputs.baseline }}
-          release-version: ${{ needs.validate.outputs.version }}
-          tree: ${{ needs.validate.outputs.tree }}
+          github-token: ${{ github.token }}
+          baseline: ${{ needs.candidate.outputs.baseline }}
+          release-version: ${{ needs.candidate.outputs.version }}
+          tree: ${{ needs.candidate.outputs.tree }}
+          candidate: ${{ runner.temp }}/release-candidate
+          evidence: ${{ runner.temp }}/release-evidence/test-evidence.json
           signing-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
           signing-passphrase: ${{ secrets.GPG_PASSPHRASE }}
-      - name: Retain exact recovery objects and assets before remote changes
+      - name: Retain exact recovery objects and tested assets before remote changes
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-recovery-${{ needs.validate.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: release-recovery-${{ needs.candidate.outputs.version }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-recovery/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 90
       - name: Atomically push and publish verified draft
         env:
-          GH_TOKEN: ${{ steps.release-token.outputs.token }}
-          RELEASE_READINESS_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           python3 "$RUNNER_TEMP/release-tools/lifecycle.py" publish \
             --output "$RUNNER_TEMP/release-recovery"
@@ -148,7 +93,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: release-preparation-logs
+          name: release-preparation-logs-${{ github.run_attempt }}
           path: ${{ runner.temp }}/release-logs/**/*.log
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 90

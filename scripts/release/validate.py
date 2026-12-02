@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Run validation in an unsigned release worktree without production credentials."""
+"""Run validation in an unsigned source candidate without production credentials."""
 
 import argparse
 import os
@@ -21,48 +21,63 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tarfile
 
 import lifecycle
 
 TOOLS = Path(__file__).resolve().parent
 
 
-def validate(plan_path, skip_tests=False):
+def run(*args, **kwargs):
+    return subprocess.run(*args, **kwargs)
+
+
+def validate(plan_path, candidate, evidence):
     plan_path = Path(plan_path).resolve()
+    candidate = Path(candidate).resolve()
+    evidence = Path(evidence).resolve()
+    launch_root = Path.cwd()
     plan = lifecycle.read_plan(plan_path)
-    # Reject credentials rather than exposing them to selected source/build files.
     lifecycle.require(not any(os.environ.get(name) for name in (
         "RELEASE_GPG_PRIVATE_KEY", "RELEASE_GPG_PRIVATE_KEY_FILE", "RELEASE_GPG_PASSPHRASE",
         "RELEASE_GPG_PASSPHRASE_FILE", "GPG_PRIVATE_KEY", "GPG_PASSPHRASE")),
         "Validation must run without signing credentials")
-    subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", str(TOOLS), "-p", "test_*.py", "-v"], check=True)
+    archives = lifecycle.verify_candidate(plan, candidate)
     with tempfile.TemporaryDirectory(prefix="release-validation-") as temp:
-        source = Path(temp) / "source"
-        lifecycle.git("worktree", "add", "--detach", str(source), plan["baseline"])
-        def guarded(*args):
-            subprocess.run([sys.executable, str(TOOLS / "guard.py"), "run", *args], cwd=source, check=True)
+        root = Path(temp)
+        with tarfile.open(archives[0]) as archive:
+            archive.extractall(root, filter="data")
+        source = root / ("alternator-client-cpp-" + plan["version"])
+        env = {**os.environ, "RELEASE_LAUNCH_ROOT": str(source)}
+        def guarded(*args, cwd=source):
+            run([sys.executable, str(TOOLS / "guard.py"), "run", *args], cwd=cwd, env=env, check=True)
         try:
-            subprocess.run([sys.executable, str(TOOLS / "lifecycle.py"), "materialize", "--plan", str(plan_path)],
-                           cwd=source, check=True)
+            guarded(sys.executable, "-m", "unittest", "discover", "-s", str(TOOLS), "-p", "test_*.py", "-v")
+            guarded("make", "test-release-notes")
             guarded("make", "build", "BUILD_CMAKE_FLAGS=-DALTERNATOR_CLIENT_CPP_REQUIRE_AWS=ON")
             guarded("make", "check")
-            if not skip_tests:
-                guarded("make", "test-unit", "BUILD_CMAKE_FLAGS=-DALTERNATOR_CLIENT_CPP_REQUIRE_AWS=ON")
-                guarded("make", "test-integration")
-            guarded(sys.executable, str(TOOLS / "package_check.py"), "--plan", str(plan_path))
-            # Reject source/index changes made by checks before recording success.
-            guarded("git", "diff", "--exit-code", plan["tree"], "--")
-            guarded("git", "diff", "--cached", "--exit-code", plan["tree"], "--")
+            guarded("make", "test-unit", "BUILD_CMAKE_FLAGS=-DALTERNATOR_CLIENT_CPP_REQUIRE_AWS=ON")
+            guarded("make", "test-integration")
+            guarded(sys.executable, str(TOOLS / "package_check.py"), "--plan", str(plan_path),
+                    "--candidate", str(candidate), cwd=launch_root)
+            # Check tracked source after tests; build products are intentionally excluded.
+            for row in lifecycle.git("ls-tree", "-rz", plan["tree"]).split(b"\0"):
+                if not row:
+                    continue
+                meta, name = row.split(b"\t", 1)
+                path = source / name.decode()
+                actual = os.readlink(path).encode() if path.is_symlink() else path.read_bytes()
+                lifecycle.require(actual == lifecycle.git("cat-file", "blob", meta.decode().split()[2]),
+                                  "Validation modified candidate source")
         finally:
-            if not skip_tests:
-                # Cleanup is best effort and cannot replace a validation failure.
-                subprocess.run([sys.executable, str(TOOLS / "guard.py"), "run", "make", "scylla-stop"], cwd=source)
-            lifecycle.git("worktree", "remove", "--force", str(source))
+            run([sys.executable, str(TOOLS / "guard.py"), "run", "make", "scylla-stop"], cwd=source, env=env)
+    lifecycle.record_evidence(plan, candidate, evidence)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--plan", required=True)
-    parser.add_argument("--skip-tests", choices=("true", "false"), default="false")
+    parser.add_argument("--candidate", required=True)
+    parser.add_argument("--evidence", required=True)
     args = parser.parse_args()
-    validate(args.plan, args.skip_tests == "true")
+    validate(args.plan, args.candidate, args.evidence)

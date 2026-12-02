@@ -16,10 +16,7 @@ name: Prepare release
 description: Reconstruct the validated tree and retain verified signed history and assets
 inputs:
   github-token:
-    description: Repository-scoped release App installation token
-    required: true
-  readiness-token:
-    description: Read-only workflow token with Actions read permission
+    description: Workflow token with Contents write permission
     required: true
   baseline:
     description: Validated baseline commit
@@ -29,6 +26,12 @@ inputs:
     required: true
   tree:
     description: Validated release tree
+    required: true
+  candidate:
+    description: Downloaded tested source candidate
+    required: true
+  evidence:
+    description: Successful test evidence for this workflow run
     required: true
   signing-private-key:
     description: Protected signing subkey
@@ -61,14 +64,16 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
-        RELEASE_READINESS_TOKEN: ${{ inputs.readiness-token }}
+        RELEASE_CANDIDATE: ${{ inputs.candidate }}
+        RELEASE_EVIDENCE: ${{ inputs.evidence }}
         RELEASE_GPG_PRIVATE_KEY: ${{ inputs.signing-private-key }}
         RELEASE_GPG_PASSPHRASE: ${{ inputs.signing-passphrase }}
         RELEASE_LOG_DIR: ${{ runner.temp }}/release-logs/preparation
       run: |
         python3 "$RUNNER_TEMP/release-tools/guard.py" run \
           python3 "$RUNNER_TEMP/release-tools/lifecycle.py" prepare \
-          --plan "$RUNNER_TEMP/release-plan.json" --output "$RUNNER_TEMP/release-recovery"
+          --plan "$RUNNER_TEMP/release-plan.json" --output "$RUNNER_TEMP/release-recovery" \
+          --candidate "$RELEASE_CANDIDATE" --evidence "$RELEASE_EVIDENCE"
     - name: Independently verify signed outputs with public material
       shell: bash
       run: python3 "$RUNNER_TEMP/release-tools/lifecycle.py" verify --output "$RUNNER_TEMP/release-recovery"

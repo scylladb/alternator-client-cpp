@@ -30,52 +30,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  validate:
+  candidate:
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    env:
-      AWS_SDK_CPP_VERSION: 1.11.844
-      AWS_SDK_CPP_INSTALL_DIR: ${{ github.workspace }}/.deps/aws-sdk-cpp
-      CMAKE_PREFIX_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp
-      LD_LIBRARY_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp/lib:${{ github.workspace }}/.deps/aws-sdk-cpp/lib64
-    outputs:
-      baseline: ${{ steps.validation.outputs.baseline }}
-      version: ${{ steps.validation.outputs.version }}
-      tree: ${{ steps.validation.outputs.tree }}
-    steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          persist-credentials: false
-      - name: Require main dispatch
-        run: test "$GITHUB_REF" = refs/heads/main
-      - name: Validate planned release
-        id: validation
-        uses: ./.github/actions/release-validate
-        with:
-          release-version: ${{ inputs.release-version }}
-          skip-tests: 'false'
-      - name: Prepare unsigned release preview
-        env:
-          RELEASE_LOG_DIR: ${{ runner.temp }}/release-logs/preview
-        run: |
-          python3 "$RUNNER_TEMP/release-tools/guard.py" run \
-            python3 "$RUNNER_TEMP/release-tools/lifecycle.py" preview \
-            --plan "$RUNNER_TEMP/release-plan.json" --output "$RUNNER_TEMP/release-preview"
-      - name: Upload unsigned preview
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-preview-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/release-preview/
-          if-no-files-found: error
-          retention-days: 7
-      - name: Upload sanitized validation logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: release-validation-logs
-          path: ${{ runner.temp }}/release-logs/**/*.log
-          if-no-files-found: ignore
-          retention-days: 7
+    uses: ./.github/workflows/release-candidate.yml
+    with:
+      release-version: ${{ inputs.release-version }}
+      check-blockers: false
