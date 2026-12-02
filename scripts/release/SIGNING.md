@@ -28,6 +28,11 @@ installation, and downstream core/AWS CMake consumer builds. Workflow-level
 `cancel-in-progress: false`. Real release validation uses read-only permissions
 and no production signing credentials, then requests protected `release`
 environment approval. Dry runs require neither production secrets nor approval.
+Real releases check the live deployment environment before validation, before
+opening the signing session, immediately before the atomic push, and immediately
+before publishing the draft. A policy mismatch or unreadable response stops the
+release. The read-only workflow token has Actions read permission for these
+queries; the publishing App retains its existing three permissions.
 
 Validation preserves launch-revision helpers before selecting source. It constructs
 an unsigned release tree whose only change is `VERSION=X.Y.Z`, runs checks in an
@@ -310,6 +315,43 @@ logs. Production signing is exercised only by the protected real release job.
 Confirm remote refs/releases are unchanged. Record the run URL before the first
 real release. Local tests and API readback do not establish that a dry run has
 occurred. Do not retire old secret copies until that rehearsal succeeds.
+
+### Read-only readiness checks
+
+Check deployment protections independently of a version or signing credentials:
+
+```sh
+python3 scripts/release/readiness.py environment --repo scylladb/alternator-client-cpp
+```
+
+This requires Actions read access. It checks the documented reviewer team,
+self-review setting, disabled administrator bypass, and the complete deployment
+branch-policy listing. Only branch `main` is allowed; tag and wildcard policies
+are rejected. Production checks use `RELEASE_READINESS_TOKEN` for these reads
+without replacing the App token used for publication. Dry runs remain independent
+of the protected environment so they can rehearse before rollout is complete.
+
+After App setup and a successful dry run on current `main`, run the administrator
+rollout check with credentials that can read environment variables, secret names,
+full tag rules including bypass actors, and Actions history:
+
+```sh
+python3 scripts/release/readiness.py rollout --repo scylladb/alternator-client-cpp
+```
+
+The check requires repository release immutability, the three protected App/ruleset
+variables and all three App/GPG secret names, verifies both pinned ruleset IDs against full administrator readback,
+and requires a successful manual Release dry run at current `main`. Paginated
+metadata must be complete; API errors, missing metadata and an advancing `main`
+fail closed. Both commands only read GitHub configuration and history.
+
+The rollout check reads secret names, never secret values. It cannot establish
+that an App private key can mint a token, that signing credentials work, or that
+an operator inspected preview artifacts. Keep the App installation check, the
+disposable-repository tag-denial test and artifact inspection as manual rollout
+steps. Save the readback and dry-run URL with their reviewed commit before closing
+the release-blocker issue. Open blocker checks remain separate: readiness success
+does not authorize publication while a `release-blocker` issue or PR is open.
 
 Release actors and reviewed launch revisions remain trusted. An authorized actor
 who modifies the workflow or runs an old workflow can bypass its internal policy;

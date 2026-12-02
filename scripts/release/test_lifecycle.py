@@ -27,6 +27,7 @@ from unittest.mock import patch
 import lifecycle
 import signing
 import validate
+import test_readiness
 import test_signing
 
 ROOT = Path(os.environ.get("RELEASE_LAUNCH_ROOT", Path(__file__).resolve().parents[2]))
@@ -70,9 +71,27 @@ class VersionTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_invalid_environment_stops_before_signing_or_push(self):
+        for code in (1, 2):
+            with self.subTest(code=code), patch.object(lifecycle, "available"), \
+                    patch.object(lifecycle.readiness, "check", return_value=code), \
+                    patch.object(lifecycle.signing, "signing_session") as session:
+                with self.assertRaisesRegex(lifecycle.ReleaseError, "deployment protections"):
+                    lifecycle.prepare_signed({}, "recovery", "owner/repo")
+                session.assert_not_called()
+            with patch.object(lifecycle, "verify_recovery", return_value={}), \
+                    patch.object(lifecycle, "available"), \
+                    patch.object(lifecycle.readiness, "check", return_value=code), \
+                    patch.object(lifecycle, "git") as git, patch.object(lifecycle, "command") as command:
+                with self.assertRaisesRegex(lifecycle.ReleaseError, "deployment protections"):
+                    lifecycle.publish("recovery", "owner/repo")
+                git.assert_not_called()
+                command.assert_not_called()
+
     def test_missing_tag_protections_stop_before_push_or_release_creation(self):
         with patch.object(lifecycle, "verify_recovery", return_value={}), \
                 patch.object(lifecycle, "available"), \
+                patch.object(lifecycle.readiness, "check", return_value=0), \
                 patch.object(lifecycle.check_blockers, "check", return_value=0), \
                 patch.object(lifecycle.tag_rules, "check", return_value=2), \
                 patch.object(lifecycle, "git") as git, patch.object(lifecycle, "command") as command:
@@ -278,7 +297,15 @@ class LifecycleTests(unittest.TestCase):
             binaries = directory / "bin"
             binaries.mkdir()
             gh = binaries / "gh"
-            gh.write_text("#!/bin/sh\ncase \"$*\" in *releases?per_page=100*|*issues?state=open*) printf '[[]]';; *) exit 99;; esac\n")
+            responses = {
+                "environments/release": test_readiness.environment(),
+                "environments/release/deployment-branch-policies?per_page=100":
+                    test_readiness.page("branch_policies", [{"name": "main", "type": "branch"}]),
+            }
+            gh.write_text(f"#!{sys.executable}\nimport json, sys\nresponses = {responses!r}\n"
+                          "endpoint = sys.argv[2].split('/', 3)[-1]\n"
+                          "if endpoint not in responses and not endpoint.startswith(('releases?', 'issues?')): sys.exit(99)\n"
+                          "print(json.dumps(responses[endpoint] if endpoint in responses else [[]]))\n")
             gh.chmod(0o700)
             plan_path = directory / "plan.json"
             output = directory / "recovery"
@@ -372,6 +399,7 @@ class LifecycleTests(unittest.TestCase):
             hook.write_text("#!/bin/sh\nwhile read old new ref; do\ncase $ref in refs/tags/*) exit 1;; esac\ndone\n")
             hook.chmod(0o700)
             with patch.object(lifecycle, "releases", return_value=[]), \
+                    patch.object(lifecycle.readiness, "check", return_value=0), \
                     patch.object(lifecycle.check_blockers, "check", return_value=0), \
                     patch.object(lifecycle.tag_rules, "check", return_value=0):
                 with self.assertRaises(lifecycle.ReleaseError):
@@ -379,7 +407,7 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": identity["baseline"]})
 
     def test_draft_first_publication_and_upload_failures(self):
-        for failure in ("upload", "replaced", "digest", "blocker", "protections", "api", None):
+        for failure in ("upload", "replaced", "digest", "blocker", "protections", "environment", "api", None):
             with self.subTest(failure=failure), self.repository() as directory:
                 identity, output = self.prepared(directory)
                 lifecycle.git("-c", "tag.gpgSign=false", "-c", "user.name=Local",
@@ -424,6 +452,7 @@ class LifecycleTests(unittest.TestCase):
                 with patch.object(lifecycle, "command", side_effect=command), \
                         patch.object(lifecycle, "api", side_effect=api), \
                         patch.object(lifecycle, "releases", side_effect=release_listing), \
+                        patch.object(lifecycle.readiness, "check", side_effect=[0, 2 if failure == "environment" else 0]) as environment, \
                         patch.object(lifecycle.check_blockers, "check", side_effect=[0, 1 if failure == "blocker" else 0]), \
                         patch.object(lifecycle.tag_rules, "check", side_effect=[0, 2 if failure == "protections" else 0]) as protections:
                     if failure == "replaced":
@@ -439,6 +468,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertIn("--draft", next(row for row in events if "create" in row))
                 self.assertEqual(any("PATCH" in row for row in events), failure is None)
                 self.assertEqual(protections.call_count, 2 if failure in (None, "protections", "blocker") else 1)
+                self.assertEqual(environment.call_count, 2 if failure in (None, "environment", "protections", "blocker") else 1)
                 self.assertFalse(any("--clobber" in row for row in events))
                 self.assertEqual(uploaded_to, [] if failure == "upload" else [123] * 6)
 
@@ -493,6 +523,9 @@ class ValidationTests(unittest.TestCase):
                 self.assertNotIn("environment: release", validation)
                 self.assertIn("    needs: validate", release)
                 self.assertIn("    environment: release", release)
+                self.assertIn("      actions: read", release)
+                self.assertIn("  actions: read", validation)
+                self.assertLess(validation.index("Verify deployment protections"), validation.index("Validate planned release"))
                 self.assertIn("uses: ./.github/actions/release-prepare", release)
                 self.assertLess(release.index("Retain exact recovery"), release.index("Atomically push"))
                 for stage in ("before validation", "after validation"):
@@ -504,6 +537,8 @@ class ValidationTests(unittest.TestCase):
                 for credential_use in ("token:", "github-token:", "GH_TOKEN:"):
                     self.assertIn(credential_use + " ${{ steps.release-token.outputs.token }}", release)
                 self.assertNotIn("GH_TOKEN: ${{ github.token }}", release)
+                self.assertIn("readiness-token: ${{ github.token }}", release)
+                self.assertIn("RELEASE_READINESS_TOKEN: ${{ github.token }}", release)
                 self.assertLess(release.index("Verify release-tag protections"), release.index("Prepare signed release"))
 
 

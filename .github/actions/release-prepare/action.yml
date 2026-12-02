@@ -18,6 +18,9 @@ inputs:
   github-token:
     description: Repository-scoped release App installation token
     required: true
+  readiness-token:
+    description: Read-only workflow token with Actions read permission
+    required: true
   baseline:
     description: Validated baseline commit
     required: true
@@ -58,6 +61,7 @@ runs:
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+        RELEASE_READINESS_TOKEN: ${{ inputs.readiness-token }}
         RELEASE_GPG_PRIVATE_KEY: ${{ inputs.signing-private-key }}
         RELEASE_GPG_PASSPHRASE: ${{ inputs.signing-passphrase }}
         RELEASE_LOG_DIR: ${{ runner.temp }}/release-logs/preparation
