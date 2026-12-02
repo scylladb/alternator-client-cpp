@@ -33,6 +33,7 @@ import tempfile
 import zipfile
 
 import check_blockers
+import readiness
 import signing
 import tag_rules
 
@@ -222,6 +223,7 @@ def preview(plan, output):
 
 def prepare_signed(plan, output, repository):
     available(plan, repository)
+    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
     with signing.signing_session() as env, signing.session_signals():
         # commit-tree/Git GPG wrapper inherit only this scoped environment.
         previous = dict(os.environ)
@@ -346,6 +348,7 @@ def verify_recovery(output):
 def publish(output, repository):
     identity = verify_recovery(output)
     available(identity, repository)
+    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
     require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
                             os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
                             os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
@@ -387,6 +390,7 @@ def publish(output, repository):
         path = assets / row["name"]
         require(row.get("state") == "uploaded" and row.get("size") == path.stat().st_size
                 and row.get("digest") == "sha256:" + digest(path), "Uploaded asset verification failed")
+    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
     require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
                             os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
                             os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
