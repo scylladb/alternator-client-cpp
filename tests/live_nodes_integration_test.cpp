@@ -151,8 +151,8 @@ private:
     std::thread worker_;
 };
 
-Config IntegrationConfig(std::uint16_t port) {
-    Config cfg;
+detail::Config IntegrationConfig(std::uint16_t port) {
+    detail::Config cfg;
     cfg.port = port;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.idle_nodes_list_update_period = std::chrono::milliseconds{0};
@@ -185,7 +185,7 @@ TEST(AlternatorLiveNodesIntegration, RoutingFallbackLearnsNodes) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewDCScope("wrongDC", NewDCScope("datacenter1"));
+    cfg.routing_scope = detail::NewDCScope("wrongDC", detail::NewDCScope("datacenter1"));
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
@@ -230,7 +230,7 @@ TEST(AlternatorLiveNodesIntegration, RejectsWrongDatacenter) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewDCScope("wrongDC");
+    cfg.routing_scope = detail::NewDCScope("wrongDC");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly(), std::runtime_error);
@@ -240,7 +240,7 @@ TEST(AlternatorLiveNodesIntegration, AcceptsCorrectDatacenter) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewDCScope("datacenter1");
+    cfg.routing_scope = detail::NewDCScope("datacenter1");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
@@ -250,7 +250,7 @@ TEST(AlternatorLiveNodesIntegration, RejectsWrongRack) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewRackScope("datacenter1", "wrongRack");
+    cfg.routing_scope = detail::NewRackScope("datacenter1", "wrongRack");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly(), std::runtime_error);
@@ -260,7 +260,7 @@ TEST(AlternatorLiveNodesIntegration, AcceptsCorrectRack) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewRackScope("datacenter1", "rack1");
+    cfg.routing_scope = detail::NewRackScope("datacenter1", "rack1");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
@@ -270,7 +270,7 @@ TEST(AlternatorLiveNodesIntegration, DetectsRackDatacenterFeatureSupport) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.routing_scope = NewDCScope("datacenter1");
+    cfg.routing_scope = detail::NewDCScope("datacenter1");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_TRUE(nodes.CheckIfRackDatacenterFeatureIsSupported());
@@ -282,7 +282,7 @@ TEST(AlternatorLiveNodesIntegration, HttpsDiscoveryWorksWhenCertificateVerificat
     auto cfg = IntegrationConfig(IntegrationHttpsPort());
     cfg.scheme = "https";
     cfg.verify_ssl = false;
-    cfg.routing_scope = NewDCScope("datacenter1");
+    cfg.routing_scope = detail::NewDCScope("datacenter1");
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_NO_THROW(nodes.UpdateLiveNodes());

@@ -14,12 +14,13 @@
  * limitations under the License.
  */
 
-#include <scylladb/alternator/aws/dynamodb_helper.h>
+#include <scylladb/alternator/detail/dynamodb_helper.h>
 
 #include "http_compression.h"
 
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentials.h>
+#include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/CoreErrors.h>
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/http/HttpClientFactory.h>
@@ -60,7 +61,7 @@
 #include <utility>
 #include <vector>
 
-namespace scylladb::alternator::aws {
+namespace scylladb::alternator::detail {
 namespace {
 
 constexpr char kAllocationTag[] = "ScyllaDBAlternatorAwsAdapter";
@@ -69,6 +70,7 @@ constexpr char kEndpointOverrideHost[] = "dynamodb.fake.alternator.cluster.node"
 struct HeaderOptimizationPolicy {
     bool enabled = false;
     std::set<std::string> allowed_headers;
+    bool suppress_user_agent = false;
 };
 
 Aws::Http::Scheme AwsScheme(const std::string& scheme) {
@@ -338,16 +340,16 @@ std::set<std::string> NormalizeHeaderAllowlist(const std::vector<std::string>& h
     return allowlist;
 }
 
-HeaderOptimizationContext HeaderOptimizationContextFromConfig(const Config& config) {
+HeaderOptimizationContext HeaderOptimizationContextFromConfig(const detail::Config& config) {
     return {
-        !config.credentials.access_key_id.empty() || !config.credentials.secret_access_key.empty(),
+        bool(config.credentials_provider) || !config.credentials.access_key_id.empty() || !config.credentials.secret_access_key.empty(),
         !config.user_agent.empty(),
     };
 }
 
-HeaderOptimizationPolicy BuildHeaderOptimizationPolicy(const Config& config) {
+HeaderOptimizationPolicy BuildHeaderOptimizationPolicy(const detail::Config& config) {
     if (!config.header_optimization) {
-        return {};
+        return {false, {}, config.user_agent.empty()};
     }
 
     auto headers = config.header_optimization->AllowedHeaders(
@@ -356,7 +358,7 @@ HeaderOptimizationPolicy BuildHeaderOptimizationPolicy(const Config& config) {
         headers.push_back(Aws::Http::CONTENT_ENCODING_HEADER);
         headers.push_back(Aws::Http::CONTENT_LENGTH_HEADER);
     }
-    return {true, NormalizeHeaderAllowlist(headers)};
+    return {true, NormalizeHeaderAllowlist(headers), config.user_agent.empty()};
 }
 
 bool AddSignedHeaders(const Aws::String& authorization, std::set<std::string>& allowed_headers) {
@@ -411,7 +413,7 @@ bool AddSignedHeaders(const Aws::String& authorization, std::set<std::string>& a
 
 void OptimizeRequestHeaders(const std::shared_ptr<Aws::Http::HttpRequest>& request,
                             const HeaderOptimizationPolicy& policy) {
-    if (!request || !policy.enabled) {
+    if (!request) {
         return;
     }
 
@@ -423,6 +425,14 @@ void OptimizeRequestHeaders(const std::shared_ptr<Aws::Http::HttpRequest>& reque
             return;
         }
         allowed_headers.insert("authorization");
+    }
+
+    // Explicit suppression also applies when general header optimization is off.
+    if (policy.suppress_user_agent && allowed_headers.count("user-agent") == 0) {
+        request->DeleteHeader(Aws::Http::USER_AGENT_HEADER);
+    }
+    if (!policy.enabled) {
+        return;
     }
 
     const auto headers = request->GetHeaders();
@@ -470,7 +480,8 @@ public:
                          std::shared_ptr<HttpRequestCompressor> request_compressor,
                          std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
                          HeaderOptimizationPolicy header_optimization,
-                         std::shared_ptr<Aws::Http::HttpClient> delegate)
+                         std::shared_ptr<Aws::Http::HttpClient> delegate,
+                         bool preserve_signatures)
         : nodes_(std::move(nodes))
         , endpoint_override_port_(endpoint_override_port)
         , request_compressor_(std::move(request_compressor))
@@ -478,7 +489,8 @@ public:
         , content_encoding_decoders_(std::move(content_encoding_decoders))
         , accept_encoding_value_(detail::BuildAcceptEncodingValue(content_encoding_decoders_))
         , header_optimization_(std::move(header_optimization))
-        , delegate_(std::move(delegate)) {
+        , delegate_(std::move(delegate))
+        , preserve_signatures_(preserve_signatures) {
         if (!nodes_) {
             throw std::invalid_argument("nodes must not be null");
         }
@@ -491,8 +503,13 @@ public:
         const std::shared_ptr<Aws::Http::HttpRequest>& request,
         Aws::Utils::RateLimits::RateLimiterInterface* read_limiter = nullptr,
         Aws::Utils::RateLimits::RateLimiterInterface* write_limiter = nullptr) const override {
-        auto node = SelectAttemptNode(request, nodes_, endpoint_override_port_);
-        if (!node.Empty() && !accept_encoding_value_.empty()) {
+        auto node = preserve_signatures_ && request->HasHeader(Aws::Http::AUTHORIZATION_HEADER)
+            ? (IsAlternatorEndpoint(request->GetUri(), *nodes_, endpoint_override_port_)
+                ? UrlFromAwsUri(request->GetUri()) : Url{})
+            : SelectAttemptNode(request, nodes_, endpoint_override_port_);
+        if (!node.Empty() && !accept_encoding_value_.empty() &&
+            !(request->HasHeader(Aws::Http::AUTHORIZATION_HEADER) &&
+              request->HasHeader(Aws::Http::ACCEPT_ENCODING_HEADER))) {
             request->SetAcceptEncoding(Aws::String(accept_encoding_value_.c_str()));
         }
         if (!node.Empty()) {
@@ -535,6 +552,7 @@ private:
     std::string accept_encoding_value_;
     HeaderOptimizationPolicy header_optimization_;
     std::shared_ptr<Aws::Http::HttpClient> delegate_;
+    bool preserve_signatures_ = false;
 };
 
 class AlternatorHttpClientFactory final : public Aws::Http::HttpClientFactory {
@@ -543,12 +561,14 @@ public:
                                 std::uint16_t endpoint_override_port,
                                 std::shared_ptr<HttpRequestCompressor> request_compressor,
                                 std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
-                                HeaderOptimizationPolicy header_optimization)
+                                HeaderOptimizationPolicy header_optimization,
+                                bool preserve_signatures)
         : nodes_(std::move(nodes))
         , endpoint_override_port_(endpoint_override_port)
         , request_compressor_(std::move(request_compressor))
         , content_encoding_decoders_(std::move(content_encoding_decoders))
-        , header_optimization_(std::move(header_optimization)) {
+        , header_optimization_(std::move(header_optimization))
+        , preserve_signatures_(preserve_signatures) {
         if (!nodes_) {
             throw std::invalid_argument("nodes must not be null");
         }
@@ -568,7 +588,8 @@ public:
             request_compressor_,
             content_encoding_decoders_,
             header_optimization_,
-            std::move(delegate));
+            std::move(delegate),
+            preserve_signatures_);
     }
 
     std::shared_ptr<Aws::Http::HttpRequest> CreateHttpRequest(
@@ -604,6 +625,7 @@ private:
     std::shared_ptr<HttpRequestCompressor> request_compressor_;
     std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders_;
     HeaderOptimizationPolicy header_optimization_;
+    bool preserve_signatures_ = false;
 };
 
 std::string EndpointOverride(std::uint16_t port, const std::string& scheme) {
@@ -615,14 +637,16 @@ std::shared_ptr<Aws::Http::HttpClientFactory> NewAlternatorHttpClientFactory(
     std::uint16_t endpoint_override_port,
     std::shared_ptr<HttpRequestCompressor> request_compressor,
     std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
-    HeaderOptimizationPolicy header_optimization) {
+    HeaderOptimizationPolicy header_optimization,
+    bool preserve_signatures) {
     return Aws::MakeShared<AlternatorHttpClientFactory>(
         kAllocationTag,
         std::move(nodes),
         endpoint_override_port,
         std::move(request_compressor),
         std::move(content_encoding_decoders),
-        std::move(header_optimization));
+        std::move(header_optimization),
+        preserve_signatures);
 }
 
 class FixedEndpointProvider final : public Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase {
@@ -962,7 +986,7 @@ Aws::Endpoint::ResolveEndpointOutcome AlternatorEndpointProvider::ResolveEndpoin
 }
 
 DynamoDBHelper::DynamoDBHelper(std::vector<std::string> initial_nodes,
-                               Config config,
+                               detail::Config config,
                                std::shared_ptr<HttpClient> discovery_http_client)
     : nodes_(std::make_shared<AlternatorLiveNodes>(std::move(initial_nodes),
                                                    config,
@@ -979,7 +1003,7 @@ DynamoDBHelper::~DynamoDBHelper() {
 }
 
 std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDB() const {
-    return NewDynamoDBWithEndpointProvider(NewEndpointProvider());
+    return NewDynamoDBWithEndpointProvider(NewEndpointProvider(), NewClientConfiguration());
 }
 
 Aws::DynamoDB::Model::PutItemOutcome DynamoDBHelper::PutItem(
@@ -1026,10 +1050,14 @@ Aws::DynamoDB::Model::BatchWriteItemOutcome DynamoDBHelper::BatchWriteItem(
 }
 
 std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBWithEndpointProvider(
-    std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider) const {
-    auto client_config = NewClientConfiguration();
-
-    if (!config_.credentials.access_key_id.empty() || !config_.credentials.secret_access_key.empty()) {
+    std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider,
+    const Aws::DynamoDB::DynamoDBClientConfiguration& client_config) const {
+    if (config_.credentials_provider) {
+        return Aws::MakeShared<Aws::DynamoDB::DynamoDBClient>(
+            "ScyllaDBAlternatorDynamoDBClient", config_.credentials_provider,
+            std::move(endpoint_provider), client_config);
+    }
+    if (config_.anonymous_credentials || !config_.credentials.access_key_id.empty() || !config_.credentials.secret_access_key.empty()) {
         Aws::Auth::AWSCredentials credentials(
             Aws::String(config_.credentials.access_key_id.c_str()),
             Aws::String(config_.credentials.secret_access_key.c_str()));
@@ -1056,7 +1084,7 @@ std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBForNod
     auto endpoint_provider = Aws::MakeShared<FixedEndpointProvider>(
         "ScyllaDBAlternatorFixedEndpointProvider",
         node);
-    auto client = NewDynamoDBWithEndpointProvider(std::move(endpoint_provider));
+    auto client = NewDynamoDBWithEndpointProvider(std::move(endpoint_provider), NewClientConfiguration());
     fixed_clients_.emplace(node, client);
     return client;
 }
@@ -1114,11 +1142,13 @@ std::shared_ptr<Aws::Http::HttpClientFactory> DynamoDBHelper::NewHttpClientFacto
         config_.port,
         config_.request_compressor,
         config_.content_encoding_decoders,
-        BuildHeaderOptimizationPolicy(config_));
+        BuildHeaderOptimizationPolicy(config_),
+        config_.preserve_signatures);
 }
 
 Aws::DynamoDB::DynamoDBClientConfiguration DynamoDBHelper::NewClientConfiguration() const {
     Aws::DynamoDB::DynamoDBClientConfiguration client_config;
+    client_config.retryStrategy = config_.retry_strategy;
     client_config.region = Aws::String(config_.aws_region.c_str());
     client_config.scheme = AwsScheme(config_.scheme);
     client_config.verifySSL = config_.verify_ssl;
@@ -1128,6 +1158,9 @@ Aws::DynamoDB::DynamoDBClientConfiguration DynamoDBHelper::NewClientConfiguratio
     client_config.requestTimeoutMs = static_cast<long>(config_.http_client_timeout.count());
     client_config.endpointOverride = Aws::String(EndpointOverride(config_.port, config_.scheme).c_str());
 
+    if (!config_.transport_id.empty()) {
+        client_config.endpointOverride = Aws::String(config_.transport_id.c_str());
+    }
     if (!config_.ca_file.empty()) {
         client_config.caFile = Aws::String(config_.ca_file.c_str());
     }
@@ -1147,18 +1180,21 @@ void DynamoDBHelper::ApplyToSDKOptions(Aws::SDKOptions& options) const {
     const auto request_compressor = config_.request_compressor;
     const auto content_encoding_decoders = config_.content_encoding_decoders;
     const auto header_optimization = BuildHeaderOptimizationPolicy(config_);
+    const auto preserve_signatures = config_.preserve_signatures;
     options.httpOptions.httpClientFactory_create_fn = [
         nodes,
         port,
         request_compressor,
         content_encoding_decoders,
-        header_optimization] {
+        header_optimization,
+        preserve_signatures] {
         return NewAlternatorHttpClientFactory(
             nodes,
             port,
             request_compressor,
             content_encoding_decoders,
-            header_optimization);
+            header_optimization,
+            preserve_signatures);
     };
 }
 
@@ -1316,7 +1352,10 @@ void DynamoDBHelper::WaitForPartitionKeyDiscovery() const {
 }
 
 std::string DynamoDBHelper::DiscoverPartitionKeyName(const std::string& table_name) const {
-    auto client = NewDynamoDB();
+    auto client_config = NewClientConfiguration();
+    client_config.httpRequestTimeoutMs = static_cast<long>(config_.discovery_timeout.count());
+    client_config.requestTimeoutMs = static_cast<long>(config_.discovery_timeout.count());
+    auto client = NewDynamoDBWithEndpointProvider(NewEndpointProvider(), client_config);
     Aws::DynamoDB::Model::DescribeTableRequest request;
     request.SetTableName(Aws::String(table_name.c_str()));
 
@@ -1344,4 +1383,4 @@ QueryPlan DynamoDBHelper::DefaultQueryPlan() const {
     return QueryPlan::FromNodesSource(*nodes_);
 }
 
-} // namespace scylladb::alternator::aws
+} // namespace scylladb::alternator::detail

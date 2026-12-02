@@ -155,50 +155,50 @@ TEST(QueryPlan, PreferredNodesComeFirstThenSortedRemaining) {
 
 TEST(KeyRouteAffinity, ReadBeforeWriteMatchesConditionalWriteHeuristics) {
     WriteOperationOptions no_options;
-    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                            WriteOperationKind::PutItem,
                                            no_options));
-    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                            WriteOperationKind::DeleteItem,
                                            no_options));
-    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                            WriteOperationKind::UpdateItem,
                                            no_options));
 
     WriteOperationOptions conditional;
     conditional.has_condition_expression = true;
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                           WriteOperationKind::PutItem,
                                           conditional));
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                           WriteOperationKind::DeleteItem,
                                           conditional));
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                           WriteOperationKind::UpdateItem,
                                           conditional));
 
     WriteOperationOptions add_update;
     add_update.attribute_updates.push_back({AttributeAction::Add, true});
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                           WriteOperationKind::UpdateItem,
                                           add_update));
 
     WriteOperationOptions delete_without_value;
     delete_without_value.attribute_updates.push_back({AttributeAction::Delete, false});
-    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                            WriteOperationKind::UpdateItem,
                                            delete_without_value));
 
     WriteOperationOptions delete_with_value;
     delete_with_value.attribute_updates.push_back({AttributeAction::Delete, true});
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::ReadBeforeWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::Rmw,
                                           WriteOperationKind::UpdateItem,
                                           delete_with_value));
 
-    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::AnyWrite,
+    EXPECT_TRUE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::AnyWrite,
                                           WriteOperationKind::PutItem,
                                           no_options));
-    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityMode::None,
+    EXPECT_FALSE(ShouldUseKeyRouteAffinity(KeyRouteAffinityType::None,
                                            WriteOperationKind::PutItem,
                                            conditional));
 }

@@ -39,17 +39,17 @@ public:
 
 class CurlHttpClient final : public HttpClient {
 public:
-    explicit CurlHttpClient(Config config);
+    explicit CurlHttpClient(detail::Config config);
     ~CurlHttpClient() override;
 
     [[nodiscard]] HttpResponse Get(const Url& url) const override;
 
 private:
-    Config config_;
+    detail::Config config_;
     mutable std::mutex mutex_;
     mutable void* reusable_handle_ = nullptr;
 };
 
-std::shared_ptr<HttpClient> NewDefaultHttpClient(const Config& config);
+std::shared_ptr<HttpClient> NewDefaultHttpClient(const detail::Config& config);
 
 } // namespace scylladb::alternator

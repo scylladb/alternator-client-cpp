@@ -14,7 +14,8 @@
  * limitations under the License.
  */
 
-#include <scylladb/alternator/aws/dynamodb_helper.h>
+#include <scylladb/alternator/alternator_client.h>
+#include <scylladb/alternator/live_nodes.h>
 
 #include <aws/core/Aws.h>
 #include <aws/dynamodb/model/AttributeDefinition.h>
@@ -78,8 +79,8 @@ std::uint16_t IntegrationHttpsPort() {
     return static_cast<std::uint16_t>(value != nullptr ? std::stoi(value) : 9999);
 }
 
-Config IntegrationConfig(std::uint16_t port, std::string scheme = "http") {
-    Config cfg;
+detail::Config IntegrationConfig(std::uint16_t port, std::string scheme = "http") {
+    detail::Config cfg;
     cfg.port = port;
     cfg.scheme = std::move(scheme);
     cfg.aws_region = "us-east-1";
@@ -92,13 +93,13 @@ Config IntegrationConfig(std::uint16_t port, std::string scheme = "http") {
     return cfg;
 }
 
-void DeleteTableIfExists(Aws::DynamoDB::DynamoDBClient& client, const char* table_name) {
+void DeleteTableIfExists(AlternatorClient& client, const char* table_name) {
     Aws::DynamoDB::Model::DeleteTableRequest request;
     request.SetTableName(table_name);
-    (void)client.DeleteTable(request);
+    (void)client.delete_table(request);
 }
 
-void CreateTable(Aws::DynamoDB::DynamoDBClient& client, const char* table_name) {
+void CreateTable(AlternatorClient& client, const char* table_name) {
     Aws::DynamoDB::Model::AttributeDefinition attr;
     attr.SetAttributeName("ID");
     attr.SetAttributeType(Aws::DynamoDB::Model::ScalarAttributeType::S);
@@ -117,11 +118,11 @@ void CreateTable(Aws::DynamoDB::DynamoDBClient& client, const char* table_name) 
     request.AddKeySchema(std::move(key));
     request.SetProvisionedThroughput(std::move(throughput));
 
-    auto outcome = client.CreateTable(request);
+    auto outcome = client.create_table(request);
     ASSERT_TRUE(outcome.IsSuccess()) << outcome.GetError().GetMessage();
 }
 
-void PutGetDeleteItem(Aws::DynamoDB::DynamoDBClient& client, const char* table_name) {
+void PutGetDeleteItem(AlternatorClient& client, const char* table_name) {
     Aws::DynamoDB::Model::AttributeValue id;
     id.SetS("123");
     Aws::DynamoDB::Model::AttributeValue name;
@@ -131,36 +132,38 @@ void PutGetDeleteItem(Aws::DynamoDB::DynamoDBClient& client, const char* table_n
     put.SetTableName(table_name);
     put.AddItem("ID", id);
     put.AddItem("Name", name);
-    auto put_outcome = client.PutItem(put);
+    auto put_outcome = client.put_item(put);
     ASSERT_TRUE(put_outcome.IsSuccess()) << put_outcome.GetError().GetMessage();
 
     Aws::DynamoDB::Model::GetItemRequest get;
     get.SetTableName(table_name);
     get.AddKey("ID", id);
-    auto get_outcome = client.GetItem(get);
+    auto get_outcome = client.get_item(get);
     ASSERT_TRUE(get_outcome.IsSuccess()) << get_outcome.GetError().GetMessage();
     EXPECT_FALSE(get_outcome.GetResult().GetItem().empty());
 
     Aws::DynamoDB::Model::DeleteItemRequest del;
     del.SetTableName(table_name);
     del.AddKey("ID", id);
-    auto del_outcome = client.DeleteItem(del);
+    auto del_outcome = client.delete_item(del);
     ASSERT_TRUE(del_outcome.IsSuccess()) << del_outcome.GetError().GetMessage();
 }
 
-void RunDynamoDBOperations(Config cfg, const char* table_name) {
-    Aws::SDKOptions sdk_options;
-    aws::DynamoDBHelper helper(IntegrationNodes(), cfg);
-    helper.ApplyToSDKOptions(sdk_options);
+void RunDynamoDBOperations(detail::Config cfg, const char* table_name) {
+    auto sdk_options = AlternatorClient::sdk_options();
     AwsApiGuard api(sdk_options);
-
-    helper.UpdateLiveNodes();
-    auto client = helper.NewDynamoDB();
-
-    DeleteTableIfExists(*client, table_name);
-    CreateTable(*client, table_name);
-    PutGetDeleteItem(*client, table_name);
-    DeleteTableIfExists(*client, table_name);
+    auto config = AlternatorConfig::builder().seed_hosts(IntegrationNodes())
+        .port(cfg.port).scheme(cfg.scheme).region(cfg.aws_region)
+        .verify_ssl(cfg.verify_ssl).ca_file(cfg.ca_file)
+        .timeout_config(cfg.http_client_timeout).connect_timeout(cfg.connect_timeout)
+        .request_compression(cfg.request_compressor)
+        .response_compression(cfg.content_encoding_decoders)
+        .node_health(cfg.node_health).build();
+    auto client = AlternatorClient::from_conf(config);
+    DeleteTableIfExists(client, table_name);
+    CreateTable(client, table_name);
+    PutGetDeleteItem(client, table_name);
+    DeleteTableIfExists(client, table_name);
 }
 
 } // namespace
@@ -184,7 +187,7 @@ TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttpWithRequestCompressionAndHead
 #endif
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.request_compressor = std::make_shared<GzipRequestCompressor>(0);
+    cfg.request_compressor = std::make_shared<ZlibRequestCompressor>(0);
     cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{
         "Host",
         "X-Amz-Target",
@@ -225,4 +228,15 @@ TEST(AwsDynamoDBIntegration, HttpsDiscoveryRejectsUntrustedCertificate) {
 
     AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
     EXPECT_THROW(nodes.UpdateLiveNodes(), std::runtime_error);
+}
+
+TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttpsWithConfiguredCAFile) {
+    REQUIRE_INTEGRATION();
+    const char* ca_file = std::getenv("ALTERNATOR_CLIENT_CPP_CA_FILE");
+    if (ca_file == nullptr || std::string(ca_file).empty()) {
+        GTEST_SKIP() << "set ALTERNATOR_CLIENT_CPP_CA_FILE to test trusted HTTPS operations";
+    }
+    auto cfg = IntegrationConfig(IntegrationHttpsPort(), "https");
+    cfg.ca_file = ca_file;
+    RunDynamoDBOperations(std::move(cfg), "cpp_integration_https_trusted");
 }

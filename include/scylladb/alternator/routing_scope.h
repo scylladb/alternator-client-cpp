@@ -16,65 +16,32 @@
 
 #pragma once
 
-#include <memory>
 #include <string>
+#include <utility>
+#include <vector>
+
+#include <scylladb/alternator/detail/routing_scope.h>
 
 namespace scylladb::alternator {
 
+class AlternatorBuilder;
+
+// A routing preference and its ordered, explicit fallbacks. Values can be reused
+// across configurations without sharing mutable routing state.
 class RoutingScope {
 public:
-    virtual ~RoutingScope() = default;
-
-    [[nodiscard]] virtual std::string Name() const = 0;
-    [[nodiscard]] virtual std::string ToString() const = 0;
-    [[nodiscard]] virtual std::string LocalNodesQuery() const = 0;
-    [[nodiscard]] virtual std::shared_ptr<const RoutingScope> Fallback() const = 0;
-    [[nodiscard]] virtual bool IsCluster() const { return false; }
-};
-
-using RoutingScopePtr = std::shared_ptr<const RoutingScope>;
-
-class ClusterScope final : public RoutingScope {
-public:
-    [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
-    [[nodiscard]] std::string LocalNodesQuery() const override;
-    [[nodiscard]] RoutingScopePtr Fallback() const override;
-    [[nodiscard]] bool IsCluster() const override;
-};
-
-class DatacenterScope final : public RoutingScope {
-public:
-    DatacenterScope(std::string datacenter, RoutingScopePtr fallback);
-
-    [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
-    [[nodiscard]] std::string LocalNodesQuery() const override;
-    [[nodiscard]] RoutingScopePtr Fallback() const override;
+    static RoutingScope from_cluster();
+    static RoutingScope from_datacenter(std::string dc);
+    static RoutingScope from_rack(std::string dc, std::string rack);
+    [[nodiscard]] RoutingScope with_fallback(const RoutingScope& fallback) const;
+    bool operator==(const RoutingScope& other) const { return scopes_ == other.scopes_; }
+    bool operator!=(const RoutingScope& other) const { return !(*this == other); }
 
 private:
-    std::string datacenter_;
-    RoutingScopePtr fallback_;
+    friend class AlternatorBuilder;
+    explicit RoutingScope(std::string dc, std::string rack);
+    [[nodiscard]] detail::RoutingScopePtr internal() const;
+    std::vector<std::pair<std::string, std::string>> scopes_;
 };
-
-class RackScope final : public RoutingScope {
-public:
-    RackScope(std::string datacenter, std::string rack, RoutingScopePtr fallback);
-
-    [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
-    [[nodiscard]] std::string LocalNodesQuery() const override;
-    [[nodiscard]] RoutingScopePtr Fallback() const override;
-    [[nodiscard]] const std::string& Datacenter() const;
-
-private:
-    std::string datacenter_;
-    std::string rack_;
-    RoutingScopePtr fallback_;
-};
-
-RoutingScopePtr NewClusterScope();
-RoutingScopePtr NewDCScope(std::string datacenter, RoutingScopePtr fallback = nullptr);
-RoutingScopePtr NewRackScope(std::string datacenter, std::string rack, RoutingScopePtr fallback = nullptr);
 
 } // namespace scylladb::alternator

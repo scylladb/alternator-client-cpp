@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
-#include <scylladb/alternator/aws/dynamodb_helper.h>
+#include <scylladb/alternator/detail/dynamodb_helper.h>
+#include <scylladb/alternator/alternator_client.h>
+#include <aws/core/auth/AWSCredentialsProvider.h>
 
 #include <aws/core/Aws.h>
 #include <aws/core/client/DefaultRetryStrategy.h>
@@ -61,6 +63,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <optional>
+#include <cstdlib>
 #include <utility>
 #include <vector>
 
@@ -584,7 +588,7 @@ std::string ResourceNotFoundResponse() {
     return R"({"__type":"com.amazonaws.dynamodb.v20120810#ResourceNotFoundException","message":"not ready"})";
 }
 
-bool WaitForPartitionKeyName(const aws::DynamoDBHelper& helper,
+bool WaitForPartitionKeyName(const detail::DynamoDBHelper& helper,
                              const std::string& table_name,
                              const std::string& partition_key_name) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
@@ -597,8 +601,8 @@ bool WaitForPartitionKeyName(const aws::DynamoDBHelper& helper,
     return false;
 }
 
-Config DiscoveryTestConfig(std::uint16_t port) {
-    Config cfg;
+detail::Config DiscoveryTestConfig(std::uint16_t port) {
+    detail::Config cfg;
     cfg.port = port;
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -608,7 +612,7 @@ Config DiscoveryTestConfig(std::uint16_t port) {
     cfg.node_health.down_node_probe_period = std::chrono::milliseconds{0};
     cfg.http_client_timeout = std::chrono::milliseconds{2000};
     cfg.connect_timeout = std::chrono::milliseconds{1000};
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     return cfg;
 }
 
@@ -647,7 +651,7 @@ public:
     }
 };
 
-std::string PartitionKeyForHost(const aws::DynamoDBHelper& helper,
+std::string PartitionKeyForHost(const detail::DynamoDBHelper& helper,
                                 const std::string& table_name,
                                 const std::string& host) {
     for (int i = 0; i < 128; ++i) {
@@ -698,17 +702,17 @@ TEST(AwsDynamoDBHelper, ConfiguresClientAndInstantiatesRequestHooks) {
     Aws::SDKOptions sdk_options;
     AwsApiGuard api(sdk_options);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = 8043;
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
     cfg.credentials = {"alternator", "secret"};
     cfg.user_agent = "test-client/1.0";
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
 
-    aws::DynamoDBHelper helper({"node1.example.com", "node2.example.com"}, cfg);
+    detail::DynamoDBHelper helper({"node1.example.com", "node2.example.com"}, cfg);
 
     auto client_config = helper.NewClientConfiguration();
     EXPECT_EQ(client_config.region, "us-east-1");
@@ -731,7 +735,7 @@ TEST(AwsDynamoDBHelper, PropagatesTransportConfigurationToAwsClientConfig) {
     Aws::SDKOptions sdk_options;
     AwsApiGuard api(sdk_options);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = 9999;
     cfg.scheme = "https";
     cfg.aws_region = "us-west-2";
@@ -742,7 +746,7 @@ TEST(AwsDynamoDBHelper, PropagatesTransportConfigurationToAwsClientConfig) {
     cfg.http_client_timeout = std::chrono::milliseconds{5678};
     cfg.user_agent = "transport-test/1.0";
 
-    aws::DynamoDBHelper helper({"node1.example.com"}, cfg);
+    detail::DynamoDBHelper helper({"node1.example.com"}, cfg);
 
     auto client_config = helper.NewClientConfiguration();
     EXPECT_EQ(client_config.region, "us-west-2");
@@ -760,8 +764,8 @@ TEST(AwsDynamoDBHelper, DefaultsToConfiguredSdkConnectionPoolLimit) {
     Aws::SDKOptions sdk_options;
     AwsApiGuard api(sdk_options);
 
-    Config cfg;
-    aws::DynamoDBHelper helper({"node1.example.com"}, cfg);
+    detail::Config cfg;
+    detail::DynamoDBHelper helper({"node1.example.com"}, cfg);
 
     auto client_config = helper.NewClientConfiguration();
     EXPECT_EQ(client_config.maxConnections, cfg.max_connections);
@@ -777,7 +781,7 @@ TEST(AwsDynamoDBHelper, AutoDiscoversPartitionKeyNameWithDescribeTable) {
     AwsApiGuard api(sdk_options);
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     EXPECT_EQ(helper.GetPartitionKeyName("orders"), "");
 
@@ -800,7 +804,7 @@ TEST(AwsDynamoDBHelper, UpdatesPartitionKeyNameOnDemand) {
     AwsApiGuard api(sdk_options);
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     EXPECT_TRUE(helper.UpdatePartitionKeyName("orders"));
     EXPECT_EQ(helper.GetPartitionKeyName("orders"), "id");
@@ -808,6 +812,29 @@ TEST(AwsDynamoDBHelper, UpdatesPartitionKeyNameOnDemand) {
 
     ASSERT_EQ(server.Requests().size(), 1U);
     EXPECT_NE(server.Requests()[0].find("DescribeTable"), std::string::npos);
+}
+
+TEST(AwsDynamoDBHelper, PartitionKeyDiscoveryUsesItsOwnRequestTimeout) {
+    KeepAliveSequenceHttpServer server({
+        {200, "OK", DescribeTableResponse("orders", "id"), std::chrono::milliseconds{300}},
+        {200, "OK", "{}", std::chrono::milliseconds{150}},
+    });
+    Aws::SDKOptions sdk_options;
+    AwsApiGuard api(sdk_options);
+    auto cfg = DiscoveryTestConfig(server.Port());
+    cfg.discovery_timeout = std::chrono::milliseconds{50};
+    cfg.key_route_affinity.partition_key_discovery_attempts = 1;
+    cfg.retry_strategy = Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("test", 0, 0);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+
+    EXPECT_FALSE(helper.UpdatePartitionKeyName("orders"));
+    EXPECT_TRUE(helper.GetPartitionKeyName("orders").empty());
+    auto client = helper.NewDynamoDB();
+    EXPECT_TRUE(client->ListTables(Aws::DynamoDB::Model::ListTablesRequest{}).IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 2U);
+    EXPECT_NE(server.Requests()[0].find("DescribeTable"), std::string::npos);
+    EXPECT_NE(server.Requests()[1].find("ListTables"), std::string::npos);
 }
 
 TEST(AwsDynamoDBHelper, RetriesPartitionKeyDiscoveryAfterTransientFailure) {
@@ -822,7 +849,7 @@ TEST(AwsDynamoDBHelper, RetriesPartitionKeyDiscoveryAfterTransientFailure) {
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.key_route_affinity.partition_key_discovery_attempts = 2;
     cfg.key_route_affinity.partition_key_discovery_initial_backoff = std::chrono::milliseconds{0};
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     EXPECT_TRUE(helper.UpdatePartitionKeyName("orders"));
     EXPECT_EQ(helper.GetPartitionKeyName("orders"), "id");
@@ -842,7 +869,7 @@ TEST(AwsDynamoDBHelper, SuppressesDuplicatePartitionKeyDiscoveryForTable) {
     AwsApiGuard api(sdk_options);
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     for (int i = 0; i < 3; ++i) {
         auto plan = helper.NewPartitionKeyQueryPlan({{"id", AttributeValue::String("order-123")}}, "orders");
@@ -864,7 +891,7 @@ TEST(AwsDynamoDBHelper, BatchWriteTriggersPartitionKeyDiscovery) {
     AwsApiGuard api(sdk_options);
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     auto plan = helper.NewBatchWriteQueryPlan({
         BatchWriteOperation::Put("orders", {{"id", AttributeValue::String("order-123")}}),
@@ -889,7 +916,7 @@ TEST(AwsDynamoDBHelper, TypedPutItemUsesSameCoordinatorForSamePartitionKey) {
 
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
-    aws::DynamoDBHelper helper({"127.0.0.1", "localhost"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1", "localhost"}, cfg);
 
     const auto partition_key = PartitionKeyForHost(helper, "orders", "127.0.0.1");
     ASSERT_NE(partition_key, "");
@@ -933,13 +960,13 @@ TEST(AwsDynamoDBHelper, DiscoveredDatacenterAffinityUsesTransportHooksAndCapture
         {200, "OK", "{}"},
     }, false);
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.routing_scope = NewRackScope("A", "r1");
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
     cfg.node_health.consecutive_server_error_threshold = 1;
     cfg.node_health.quarantine_success_threshold = 2;
     cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(
         std::vector<std::string>{"Host", "X-Amz-Target", "Content-Length"});
-    auto prepared_helper = std::make_unique<aws::DynamoDBHelper>(
+    auto prepared_helper = std::make_unique<detail::DynamoDBHelper>(
         std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<ScopedDiscovery>());
     prepared_helper->UpdateLiveNodes();
     Aws::SDKOptions sdk_options;
@@ -989,11 +1016,11 @@ TEST(AwsDynamoDBHelper, AffinitySdkRetriesKeepCapturedNodesAcrossRefreshForSingl
         {200, "OK", "{}"},
     }, false);
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.routing_scope = NewRackScope("A", "r1");
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
     cfg.node_health.disabled = true;
     auto discovery = std::make_shared<AffinityRetryDiscovery>();
-    auto prepared = std::make_unique<aws::DynamoDBHelper>(std::vector<std::string>{"127.0.0.1"}, cfg, discovery);
+    auto prepared = std::make_unique<detail::DynamoDBHelper>(std::vector<std::string>{"127.0.0.1"}, cfg, discovery);
     prepared->UpdateLiveNodes();
     Aws::SDKOptions options;
     prepared->ApplyToSDKOptions(options);
@@ -1047,14 +1074,14 @@ TEST(AwsDynamoDBHelper, AffinityRetryHealthUsesActualAttemptsAndPreservesFallbac
                 responses.push_back({200, "OK", "{}"});
                 KeepAliveSequenceHttpServer server(std::move(responses), false);
                 auto cfg = DiscoveryTestConfig(server.Port());
-                cfg.routing_scope = NewRackScope("A", "r1");
+                cfg.routing_scope = detail::NewRackScope("A", "r1");
                 cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
                 cfg.node_health.consecutive_server_error_threshold = 3;
                 cfg.node_health.quarantine_success_threshold = 2;
-                auto prepared = std::make_unique<aws::DynamoDBHelper>(
+                auto prepared = std::make_unique<detail::DynamoDBHelper>(
                     std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<AffinityRetryDiscovery>());
                 prepared->UpdateLiveNodes();
-                auto foreign = std::make_unique<aws::DynamoDBHelper>(
+                auto foreign = std::make_unique<detail::DynamoDBHelper>(
                     std::vector<std::string>{"foreign.invalid"}, cfg);
                 const auto foreign_membership = foreign->Nodes()->GetActiveKeyRouteAffinityNodes();
                 Aws::SDKOptions options;
@@ -1139,11 +1166,11 @@ TEST(AwsDynamoDBHelper, AffinityWithoutUsableTargetsKeepsOrdinarySdkRetrySelecti
             {200, "OK", "{}"},
         }, false);
         auto cfg = DiscoveryTestConfig(server.Port());
-        cfg.routing_scope = NewRackScope("A", "r1");
+        cfg.routing_scope = detail::NewRackScope("A", "r1");
         cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
         cfg.node_health.consecutive_server_error_threshold = 1;
         cfg.node_health.quarantine_success_threshold = 2;
-        auto prepared = std::make_unique<aws::DynamoDBHelper>(
+        auto prepared = std::make_unique<detail::DynamoDBHelper>(
             std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<ScopedDiscovery>());
         prepared->UpdateLiveNodes();
         Aws::SDKOptions options;
@@ -1196,10 +1223,10 @@ TEST(AwsDynamoDBHelper, ConcurrentAffinityCallsHaveIndependentSdkRetryPlans) {
         {200, "OK", "{}"},
     }, false);
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.routing_scope = NewRackScope("A", "r1");
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
     cfg.node_health.disabled = true;
-    auto prepared = std::make_unique<aws::DynamoDBHelper>(
+    auto prepared = std::make_unique<detail::DynamoDBHelper>(
         std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<AffinityRetryDiscovery>());
     prepared->UpdateLiveNodes();
     Aws::SDKOptions options;
@@ -1244,9 +1271,9 @@ TEST(AwsDynamoDBHelper, BatchWithoutKnownPartitionKeysKeepsOrdinaryRouting) {
     const auto body = R"({"Table":{"KeySchema":[{"AttributeName":"id","KeyType":"HASH"}]}})";
     KeepAliveSequenceHttpServer server({{200, "OK", body}, {200, "OK", body}}, false);
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.routing_scope = NewRackScope("A", "r1");
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
     cfg.key_route_affinity.partition_key_discovery_attempts = 1;
-    auto prepared = std::make_unique<aws::DynamoDBHelper>(
+    auto prepared = std::make_unique<detail::DynamoDBHelper>(
         std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<ScopedDiscovery>());
     prepared->UpdateLiveNodes();
     Aws::SDKOptions options;
@@ -1292,10 +1319,10 @@ TEST(AwsDynamoDBHelper, AffinityTransportHandlesAttemptHeadersAndPreservesCaller
     };
     KeepAliveSequenceHttpServer server(std::vector<SequencedHttpResponse>(cases.size() + 3), false);
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.routing_scope = NewRackScope("A", "r1");
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
     cfg.node_health.disabled = true;
-    auto prepared = std::make_unique<aws::DynamoDBHelper>(
+    auto prepared = std::make_unique<detail::DynamoDBHelper>(
         std::vector<std::string>{"127.0.0.1"}, cfg, std::make_shared<AffinityRetryDiscovery>());
     prepared->UpdateLiveNodes();
     Aws::SDKOptions options;
@@ -1368,7 +1395,7 @@ TEST(AwsDynamoDBHelper, TypedWriteMethodsSendRequestsThroughHelper) {
 
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.key_route_affinity.partition_key_by_table = {{"orders", "id"}};
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::DynamoDB::Model::PutItemRequest put;
     put.SetTableName("orders");
@@ -1413,7 +1440,7 @@ TEST(AwsDynamoDBHelper, TypedWriteMethodsSendRequestsThroughHelper) {
 TEST(AwsDynamoDBHelper, HttpClientFactoryRotatesNodesAcrossRetries) {
     RetryingHttpServer server(2);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = server.Port();
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -1422,7 +1449,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryRotatesNodesAcrossRetries) {
     cfg.http_client_timeout = std::chrono::milliseconds{2000};
     cfg.connect_timeout = std::chrono::milliseconds{1000};
 
-    aws::DynamoDBHelper helper({"127.0.0.1", "localhost"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1", "localhost"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1459,7 +1486,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryOptimizesSignedRequestHeaders) {
 
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.header_optimization = std::make_shared<DefaultHeaderOptimization>();
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1508,7 +1535,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryPreservesSigningWithExternalCredentials
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.credentials = {};
     cfg.header_optimization = std::make_shared<DefaultHeaderOptimization>();
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1556,7 +1583,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryUsesCustomOptimizedHeaderAllowlist) {
         "X-Amz-Target",
         "Content-Length",
     });
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1615,7 +1642,7 @@ TEST(AwsDynamoDBHelper, HeaderOptimizationUsesEachRequestsSignedHeaders) {
     KeepAliveSequenceHttpServer server(std::vector<SequencedHttpResponse>(cases.size()));
     auto cfg = DiscoveryTestConfig(server.Port());
     cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{"Host"});
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
     Aws::SDKOptions options;
     AwsApiGuard api(options);
     auto factory = helper.NewHttpClientFactory();
@@ -1655,7 +1682,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDecodesGzipResponses) {
         GzipJsonResponse(R"({"TableNames":[]})"),
     });
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = server.Port();
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -1665,7 +1692,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDecodesGzipResponses) {
     cfg.connect_timeout = std::chrono::milliseconds{1000};
     cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
 
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1701,7 +1728,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotAdvertiseCompressionForNonAltern
         {200, "OK", R"({"TableNames":[]})"},
     });
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = server.Port();
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -1711,7 +1738,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotAdvertiseCompressionForNonAltern
     cfg.connect_timeout = std::chrono::milliseconds{1000};
     cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
 
-    aws::DynamoDBHelper helper({"node1.example.com"}, cfg);
+    detail::DynamoDBHelper helper({"node1.example.com"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1749,14 +1776,14 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryCompressesGzipRequests) {
     });
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.request_compressor = std::make_shared<GzipRequestCompressor>();
+    cfg.request_compressor = std::make_shared<ZlibRequestCompressor>();
     cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{
         "Host",
         "X-Amz-Target",
         "Content-Length",
     });
 
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1807,14 +1834,14 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotCompressRequestsBelowMinimumSize
     });
 
     auto cfg = DiscoveryTestConfig(server.Port());
-    cfg.request_compressor = std::make_shared<GzipRequestCompressor>();
+    cfg.request_compressor = std::make_shared<ZlibRequestCompressor>();
     cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{
         "Host",
         "X-Amz-Target",
         "Content-Length",
     });
 
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1864,7 +1891,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryKeepsOriginalRequestWhenCompressorDecli
         "Content-Length",
     });
 
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1904,7 +1931,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotCompressRequestsForNonAlternator
         {200, "OK", "{}"},
     });
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = server.Port();
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -1912,9 +1939,9 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotCompressRequestsForNonAlternator
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.http_client_timeout = std::chrono::milliseconds{2000};
     cfg.connect_timeout = std::chrono::milliseconds{1000};
-    cfg.request_compressor = std::make_shared<GzipRequestCompressor>(0);
+    cfg.request_compressor = std::make_shared<ZlibRequestCompressor>(0);
 
-    aws::DynamoDBHelper helper({"node1.example.com"}, cfg);
+    detail::DynamoDBHelper helper({"node1.example.com"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1953,7 +1980,7 @@ TEST(AwsDynamoDBHelper, HandlesRepeatedNonSuccessDynamoDbResponses) {
         {200, "OK", R"({"TableNames":[]})"},
     });
 
-    Config cfg;
+    detail::Config cfg;
     cfg.port = server.Port();
     cfg.scheme = "http";
     cfg.aws_region = "us-east-1";
@@ -1963,7 +1990,7 @@ TEST(AwsDynamoDBHelper, HandlesRepeatedNonSuccessDynamoDbResponses) {
     cfg.http_client_timeout = std::chrono::milliseconds{2000};
     cfg.connect_timeout = std::chrono::milliseconds{1000};
 
-    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    detail::DynamoDBHelper helper({"127.0.0.1"}, cfg);
 
     Aws::SDKOptions sdk_options;
     helper.ApplyToSDKOptions(sdk_options);
@@ -1991,4 +2018,231 @@ TEST(AwsDynamoDBHelper, HandlesRepeatedNonSuccessDynamoDbResponses) {
 
     EXPECT_EQ(server.Requests().size(), 3U);
     EXPECT_GE(server.AcceptCount(), 1);
+}
+
+TEST(AlternatorClient, ValidatesSeedsAuthAndSdkInitialization) {
+    EXPECT_THROW((void)AlternatorClient::from_conf(AlternatorConfig::builder().seed_hosts({"localhost"}).build()), std::logic_error);
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    EXPECT_THROW((void)AlternatorClient::from_conf(AlternatorConfig::builder().build()), std::invalid_argument);
+    for (const auto& seed : {"", "http://localhost", "localhost:8080", "localhost/path", "localhost host"}) {
+        EXPECT_THROW((void)AlternatorClient::from_conf(AlternatorConfig::builder().seed_hosts({seed}).build()), std::invalid_argument);
+    }
+    EXPECT_THROW((void)AlternatorClient::from_conf(AlternatorConfig::builder().seed_hosts({"localhost"}).require_auth().build()), std::invalid_argument);
+}
+
+TEST(AlternatorClient, SendsUnsignedRequestsAndUsesOnlyFirstSeedWithoutDiscovery) {
+    KeepAliveSequenceHttpServer server({{200, "OK", R"({"TableNames":["orders"]})"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1", "unreachable.invalid"}).port(server.Port())
+        .without_discovery().build());
+    auto result = client.list_tables();
+    ASSERT_TRUE(result.IsSuccess()) << result.GetError().GetMessage();
+    ASSERT_EQ(result.GetResult().GetTableNames().size(), 1U);
+    EXPECT_EQ(result.GetResult().GetTableNames()[0], "orders");
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 1U);
+    EXPECT_EQ(RequestHeaders(server.Requests()[0]).count("authorization"), 0U);
+    EXPECT_EQ(RequestHeaders(server.Requests()[0]).count("content-type"), 0U);
+    EXPECT_EQ(HostHeader(server.Requests()[0]), "127.0.0.1:" + std::to_string(server.Port()));
+}
+
+TEST(AlternatorClient, ClientsFromOneConfigHaveIndependentTransportSettings) {
+    KeepAliveSequenceHttpServer first({{200, "OK", "{}"}});
+    KeepAliveSequenceHttpServer second({{200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto base = AlternatorConfig::builder().seed_hosts({"127.0.0.1"}).without_discovery().build();
+    auto a = AlternatorClient::from_conf(base.to_builder().port(first.Port()).user_agent("client-a").build());
+    auto b = AlternatorClient::from_conf(base.to_builder().port(second.Port()).user_agent("client-b").optimize_headers(false).build());
+    EXPECT_TRUE(a.list_tables().IsSuccess());
+    EXPECT_TRUE(b.list_tables().IsSuccess());
+    first.Wait(); second.Wait();
+    ASSERT_EQ(first.Requests().size(), 1U);
+    ASSERT_EQ(second.Requests().size(), 1U);
+    EXPECT_EQ(RequestHeaders(first.Requests()[0]).at("user-agent"), "client-a");
+    EXPECT_EQ(RequestHeaders(first.Requests()[0]).count("content-type"), 0U);
+    EXPECT_EQ(RequestHeaders(second.Requests()[0]).count("content-type"), 1U);
+    EXPECT_EQ(a.config().user_agent(), "client-a");
+    EXPECT_EQ(b.config().user_agent(), "client-b");
+}
+
+TEST(AlternatorClient, WithoutUserAgentDoesNotRequireHeaderOptimization) {
+    for (const bool signed_request : {false, true}) {
+        KeepAliveSequenceHttpServer server({{200, "OK", "{}"}});
+        auto options = AlternatorClient::sdk_options();
+        AwsApiGuard api(options);
+        auto builder = AlternatorConfig::builder().seed_hosts({"127.0.0.1"}).port(server.Port())
+            .without_discovery().without_user_agent().optimize_headers(false);
+        if (signed_request) {
+            builder.credentials_provider(
+                Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>("test", "access", "secret"));
+        }
+        auto client = AlternatorClient::from_conf(builder.build());
+        Aws::Http::HeaderValueCollection signed_headers;
+        Aws::DynamoDB::Model::ListTablesRequest request;
+        request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+            signed_headers = signed_request.GetHeaders();
+        });
+        EXPECT_TRUE(client.list_tables(request).IsSuccess());
+        server.Wait();
+        ASSERT_EQ(server.Requests().size(), 1U);
+        const auto headers = RequestHeaders(server.Requests()[0]);
+        EXPECT_EQ(headers.count("user-agent"), 0U);
+        EXPECT_EQ(headers.count("content-type"), 1U);
+        if (signed_request) {
+            ExpectSignedHeadersPreserved(signed_headers, headers);
+        }
+    }
+}
+
+TEST(AlternatorClient, PreservesSignedAcceptEncodingWithResponseCompression) {
+#if !SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
+    GTEST_SKIP() << "zlib support is not enabled";
+#endif
+    KeepAliveSequenceHttpServer server({{200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1"}).port(server.Port()).without_discovery()
+        .credentials_provider(Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>("test", "access", "secret"))
+        .response_compression(ResponseCompression::enabled(ResponseCompressionAlgorithm::Gzip)).build());
+    Aws::DynamoDB::Model::ListTablesRequest request;
+    request.SetAdditionalCustomHeaderValue("Accept-Encoding", "identity");
+    Aws::Http::HeaderValueCollection signed_headers;
+    request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+        signed_headers = signed_request.GetHeaders();
+    });
+    EXPECT_TRUE(client.list_tables(request).IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 1U);
+    const auto headers = RequestHeaders(server.Requests()[0]);
+    EXPECT_EQ(signed_headers.at("accept-encoding"), "identity");
+    EXPECT_EQ(headers.at("accept-encoding"), "identity");
+    ExpectSignedHeadersPreserved(signed_headers, headers);
+}
+
+TEST(AlternatorClient, SignsWithConfiguredProviderAndKeepsSignedEndpointOnRetry) {
+    KeepAliveSequenceHttpServer server({{500, "Internal Server Error", "{}"}, {200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto provider = Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>("test", "access", "secret");
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1", "localhost"}).port(server.Port())
+        .credentials_provider(provider).require_auth()
+        .active_interval(std::chrono::hours{1}).idle_interval(std::chrono::hours{1})
+        .retry_config(Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("test", 1, 0)).build());
+    Aws::Http::HeaderValueCollection signed_headers;
+    Aws::DynamoDB::Model::ListTablesRequest request;
+    request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+        signed_headers = signed_request.GetHeaders();
+    });
+    EXPECT_TRUE(client.list_tables(request).IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 2U);
+    EXPECT_EQ(HostHeader(server.Requests()[0]), HostHeader(server.Requests()[1]));
+    const auto headers = RequestHeaders(server.Requests().back());
+    EXPECT_EQ(headers.at("authorization"), signed_headers.at("authorization"));
+    EXPECT_EQ(headers.at("host"), signed_headers.at("host"));
+    EXPECT_EQ(headers.at("x-amz-date"), signed_headers.at("x-amz-date"));
+}
+
+TEST(AlternatorClient, RejectsEmptyProviderResultsInsteadOfSendingUnsigned) {
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto provider = Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>("test", "", "");
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1"}).without_discovery().credentials_provider(provider).build());
+    EXPECT_THROW((void)client.list_tables(), std::runtime_error);
+}
+
+TEST(AlternatorClient, TypedWritesKeepConfiguredAffinity) {
+    KeepAliveSequenceHttpServer server({{200, "OK", "{}"}, {200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto affinity = KeyRouteAffinityConfig::builder().with_type(KeyRouteAffinityType::AnyWrite)
+        .with_pk_info("orders", "id").build();
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1", "localhost"}).port(server.Port()).key_route_affinity(affinity)
+        .active_interval(std::chrono::hours{1}).idle_interval(std::chrono::hours{1}).build());
+    Aws::DynamoDB::Model::PutItemRequest request;
+    request.SetTableName("orders");
+    request.AddItem("id", AwsStringValue("order-123"));
+    EXPECT_TRUE(client.put_item(request).IsSuccess());
+    EXPECT_TRUE(client.put_item(request).IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 2U);
+    EXPECT_EQ(HostHeader(server.Requests()[0]), HostHeader(server.Requests()[1]));
+}
+
+TEST(AlternatorClient, WithoutDiscoveryNeverProbesOrRewritesFailedProxyRequests) {
+    KeepAliveSequenceHttpServer server({{500, "Internal Server Error", "{}"}, {200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    NodeHealthStoreConfig health;
+    health.consecutive_server_error_threshold = 1;
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1", "unreachable.invalid"}).port(server.Port())
+        .without_discovery().node_health(health)
+        .retry_config(Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("test", 1, 0)).build());
+    EXPECT_TRUE(client.list_tables().IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 2U);
+    for (const auto& request : server.Requests()) {
+        EXPECT_EQ(request.find("POST / HTTP/"), 0U);
+        EXPECT_EQ(HostHeader(request), "127.0.0.1:" + std::to_string(server.Port()));
+    }
+}
+
+TEST(AlternatorClient, DeflateConfigurationCompressesTheActualRequestBody) {
+#if !SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
+    GTEST_SKIP() << "zlib support is not enabled";
+#endif
+    KeepAliveSequenceHttpServer server({{200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1"}).port(server.Port()).without_discovery()
+        .request_compression(RequestCompression::enabled(CompressionAlgorithm::Deflate, CompressionLevel::fast(), 0))
+        .build());
+    Aws::DynamoDB::Model::PutItemRequest request;
+    request.SetTableName("orders");
+    request.AddItem("id", AwsStringValue("order-123"));
+    request.AddItem("payload", AwsStringValue("created"));
+    EXPECT_TRUE(client.put_item(request).IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 1U);
+    EXPECT_EQ(RequestHeaders(server.Requests()[0]).at("content-encoding"), "deflate");
+    ZlibContentEncodingDecoder decoder;
+    ExpectPutItemRequestBody(decoder.Decode(RequestBody(server.Requests()[0]), "deflate"));
+}
+
+TEST(AlternatorClient, DefaultNoAuthIgnoresAmbientAwsCredentials) {
+    struct Environment {
+        std::map<std::string, std::optional<std::string>> saved;
+        void set(const char* name, const char* value) {
+            const auto* previous = std::getenv(name);
+            saved[name] = previous ? std::optional<std::string>(previous) : std::nullopt;
+            setenv(name, value, 1);
+        }
+        ~Environment() {
+            for (const auto& [name, value] : saved) {
+                if (value) { setenv(name.c_str(), value->c_str(), 1); }
+                else { unsetenv(name.c_str()); }
+            }
+        }
+    } environment;
+    environment.set("AWS_ACCESS_KEY_ID", "ambient-access");
+    environment.set("AWS_SECRET_ACCESS_KEY", "ambient-secret");
+    KeepAliveSequenceHttpServer server({{200, "OK", "{}"}});
+    auto options = AlternatorClient::sdk_options();
+    AwsApiGuard api(options);
+    auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+        .seed_hosts({"127.0.0.1"}).port(server.Port()).without_discovery().build());
+    EXPECT_TRUE(client.list_tables().IsSuccess());
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), 1U);
+    EXPECT_EQ(RequestHeaders(server.Requests()[0]).count("authorization"), 0U);
 }

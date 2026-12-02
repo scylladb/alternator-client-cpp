@@ -82,7 +82,7 @@ bool CurlUsesOpenSslBackend() {
 
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
 CURLcode ConfigureSslContext(CURL*, void* ssl_context, void* userdata) {
-    const auto* config = static_cast<const Config*>(userdata);
+    const auto* config = static_cast<const detail::Config*>(userdata);
     if (config == nullptr || ssl_context == nullptr) {
         return CURLE_OK;
     }
@@ -103,7 +103,7 @@ CURLcode ConfigureSslContext(CURL*, void* ssl_context, void* userdata) {
 void ConfigureCurlForGet(
     CURL* curl,
     const Url& url,
-    const Config& config,
+    const detail::Config& config,
     std::string& body,
     std::string& response_headers) {
     curl_easy_reset(curl);
@@ -151,7 +151,7 @@ void ConfigureCurlForGet(
 #endif
 }
 
-HttpResponse PerformCurlGet(CURL* curl, const Url& url, const Config& config) {
+HttpResponse PerformCurlGet(CURL* curl, const Url& url, const detail::Config& config) {
     std::string body;
     std::string response_headers;
     ConfigureCurlForGet(curl, url, config, body, response_headers);
@@ -187,7 +187,7 @@ HttpResponse PerformCurlGet(CURL* curl, const Url& url, const Config& config) {
 
 } // namespace
 
-CurlHttpClient::CurlHttpClient(Config config)
+CurlHttpClient::CurlHttpClient(detail::Config config)
     : config_(std::move(config)) {
     EnsureCurlInitialized();
 }
@@ -350,7 +350,7 @@ HttpResponse ParseHttpResponse(
 
 } // namespace
 
-CurlHttpClient::CurlHttpClient(Config config)
+CurlHttpClient::CurlHttpClient(detail::Config config)
     : config_(std::move(config)) {}
 
 CurlHttpClient::~CurlHttpClient() = default;
@@ -384,7 +384,7 @@ HttpResponse CurlHttpClient::Get(const Url& url) const {
 
 #endif
 
-std::shared_ptr<HttpClient> NewDefaultHttpClient(const Config& config) {
+std::shared_ptr<HttpClient> NewDefaultHttpClient(const detail::Config& config) {
     return std::make_shared<CurlHttpClient>(config);
 }
 

@@ -119,15 +119,15 @@ bool DoesWriteNeedReadBeforeWrite(WriteOperationKind kind, const WriteOperationO
     return false;
 }
 
-bool ShouldUseKeyRouteAffinity(KeyRouteAffinityMode mode,
+bool ShouldUseKeyRouteAffinity(KeyRouteAffinityType mode,
                                WriteOperationKind kind,
                                const WriteOperationOptions& options) {
     switch (mode) {
-    case KeyRouteAffinityMode::None:
+    case KeyRouteAffinityType::None:
         return false;
-    case KeyRouteAffinityMode::ReadBeforeWrite:
+    case KeyRouteAffinityType::Rmw:
         return DoesWriteNeedReadBeforeWrite(kind, options);
-    case KeyRouteAffinityMode::AnyWrite:
+    case KeyRouteAffinityType::AnyWrite:
         return true;
     }
     return false;

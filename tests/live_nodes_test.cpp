@@ -53,16 +53,16 @@ private:
     Handler handler_;
 };
 
-class CallbackRoutingScope final : public RoutingScope {
+class CallbackRoutingScope final : public detail::RoutingScope {
 public:
     std::function<std::string()> query;
-    std::function<RoutingScopePtr()> fallback = [] { return RoutingScopePtr{}; };
+    std::function<detail::RoutingScopePtr()> fallback = [] { return detail::RoutingScopePtr{}; };
     std::function<bool()> cluster = [] { return false; };
 
     std::string Name() const override { return "custom"; }
     std::string ToString() const override { return "custom"; }
     std::string LocalNodesQuery() const override { return query(); }
-    RoutingScopePtr Fallback() const override { return fallback(); }
+    detail::RoutingScopePtr Fallback() const override { return fallback(); }
     bool IsCluster() const override { return cluster(); }
 };
 
@@ -196,8 +196,8 @@ private:
 };
 
 TEST(AlternatorLiveNodes, RoutingScopeFallbackRetriesKnownNodes) {
-    Config cfg;
-    cfg.routing_scope = NewDCScope("wrong", NewDCScope("target"));
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewDCScope("wrong", detail::NewDCScope("target"));
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::atomic<int> fallback_requests{0};
@@ -221,8 +221,8 @@ TEST(AlternatorLiveNodes, RoutingScopeFallbackRetriesKnownNodes) {
 }
 
 TEST(AlternatorLiveNodes, ClusterScopeMergesSeedNodes) {
-    Config cfg;
-    cfg.routing_scope = NewClusterScope();
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::atomic<int> dc1_requests{0};
@@ -256,12 +256,12 @@ TEST(AlternatorLiveNodes, ClusterScopeMergesSeedNodes) {
 }
 
 TEST(AlternatorLiveNodes, KeyRouteAffinityUsesDatacenterNodesAcrossRackScopes) {
-    Config rack1_config;
-    rack1_config.routing_scope = NewRackScope("dc1", "rack1");
-    rack1_config.key_route_affinity.mode = KeyRouteAffinityMode::ReadBeforeWrite;
+    detail::Config rack1_config;
+    rack1_config.routing_scope = detail::NewRackScope("dc1", "rack1");
+    rack1_config.key_route_affinity.mode = KeyRouteAffinityType::Rmw;
     rack1_config.nodes_list_update_period = std::chrono::milliseconds{0};
-    Config rack2_config = rack1_config;
-    rack2_config.routing_scope = NewRackScope("dc1", "rack2");
+    detail::Config rack2_config = rack1_config;
+    rack2_config.routing_scope = detail::NewRackScope("dc1", "rack2");
 
     std::atomic<int> dc_requests{0};
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -336,9 +336,9 @@ TEST(AlternatorLiveNodes, KeyRouteAffinityUsesDatacenterNodesAcrossRackScopes) {
 }
 
 TEST(AlternatorLiveNodes, AffinityPreservesExplicitDatacenterAndClusterFallbackOrder) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", NewRackScope("B", "r2", NewClusterScope()));
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", detail::NewRackScope("B", "r2", detail::NewClusterScope()));
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     int phase = 0;
     std::vector<std::string> queries;
@@ -381,9 +381,9 @@ TEST(AlternatorLiveNodes, AffinityPreservesExplicitDatacenterAndClusterFallbackO
 }
 
 TEST(AlternatorLiveNodes, AffinityReusesOrdinaryFallbackOnlyAfterPreferredDatacenter) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", NewDCScope("B"));
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", detail::NewDCScope("B"));
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     bool preferred_available = true;
     std::vector<std::string> queries;
@@ -411,9 +411,9 @@ TEST(AlternatorLiveNodes, AffinityReusesOrdinaryFallbackOnlyAfterPreferredDatace
 }
 
 TEST(AlternatorLiveNodes, AffinityReusesMatchingOrdinaryDatacenter) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", NewDCScope("A"));
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", detail::NewDCScope("A"));
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     std::vector<std::string> queries;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         queries.push_back(url.query);
@@ -426,9 +426,9 @@ TEST(AlternatorLiveNodes, AffinityReusesMatchingOrdinaryDatacenter) {
 }
 
 TEST(AlternatorLiveNodes, AffinityKeepsStartupAndFailureFallbackThenRecoversWithoutImplicitCluster) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     int phase = 0;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -471,32 +471,32 @@ TEST(AlternatorLiveNodes, AffinityKeepsStartupAndFailureFallbackThenRecoversWith
 }
 
 TEST(AlternatorLiveNodes, AffinityPreservesCustomScopesAndAvoidsUnnecessaryDiscovery) {
-    class CustomScope final : public RoutingScope {
+    class CustomScope final : public detail::RoutingScope {
     public:
-        explicit CustomScope(RoutingScopePtr fallback = nullptr) : fallback_(std::move(fallback)) {}
+        explicit CustomScope(detail::RoutingScopePtr fallback = nullptr) : fallback_(std::move(fallback)) {}
         std::string Name() const override { return "Rack"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override { return "opaque=scope"; }
-        RoutingScopePtr Fallback() const override { return fallback_; }
+        detail::RoutingScopePtr Fallback() const override { return fallback_; }
     private:
-        RoutingScopePtr fallback_;
+        detail::RoutingScopePtr fallback_;
     };
     struct DiscoveryCase {
         const char* name;
-        KeyRouteAffinityMode mode;
-        RoutingScopePtr scope;
+        KeyRouteAffinityType mode;
+        detail::RoutingScopePtr scope;
     };
     const std::vector<DiscoveryCase> cases{
-        {"disabled rack affinity", KeyRouteAffinityMode::None, NewRackScope("A", "r1")},
-        {"datacenter affinity", KeyRouteAffinityMode::AnyWrite, NewDCScope("A")},
-        {"cluster affinity", KeyRouteAffinityMode::AnyWrite, NewClusterScope()},
-        {"custom scope", KeyRouteAffinityMode::AnyWrite, std::make_shared<CustomScope>()},
-        {"unused custom rack fallback", KeyRouteAffinityMode::AnyWrite,
-            std::make_shared<CustomScope>(NewRackScope("B", "r2"))},
+        {"disabled rack affinity", KeyRouteAffinityType::None, detail::NewRackScope("A", "r1")},
+        {"datacenter affinity", KeyRouteAffinityType::AnyWrite, detail::NewDCScope("A")},
+        {"cluster affinity", KeyRouteAffinityType::AnyWrite, detail::NewClusterScope()},
+        {"custom scope", KeyRouteAffinityType::AnyWrite, std::make_shared<CustomScope>()},
+        {"unused custom rack fallback", KeyRouteAffinityType::AnyWrite,
+            std::make_shared<CustomScope>(detail::NewRackScope("B", "r2"))},
     };
     for (const auto& test_case : cases) {
         SCOPED_TRACE(test_case.name);
-        Config cfg;
+        detail::Config cfg;
         cfg.key_route_affinity.mode = test_case.mode;
         cfg.routing_scope = test_case.scope;
         std::vector<std::string> queries;
@@ -509,9 +509,9 @@ TEST(AlternatorLiveNodes, AffinityPreservesCustomScopesAndAvoidsUnnecessaryDisco
         EXPECT_EQ(queries, std::vector<std::string>({cfg.routing_scope->LocalNodesQuery()}));
         EXPECT_EQ(nodes.GetActiveKeyRouteAffinityNodes(), nodes.GetActiveNodes());
     }
-    Config cfg;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
-    cfg.routing_scope = std::make_shared<CustomScope>(NewRackScope("B", "r2"));
+    detail::Config cfg;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
+    cfg.routing_scope = std::make_shared<CustomScope>(detail::NewRackScope("B", "r2"));
     std::vector<std::string> queries;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         queries.push_back(url.query);
@@ -526,10 +526,10 @@ TEST(AlternatorLiveNodes, AffinityPreservesCustomScopesAndAvoidsUnnecessaryDisco
 }
 
 TEST(AlternatorLiveNodes, AffinityDeduplicatesRepeatedRacksAndMatchingDatacenters) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1",
-        NewRackScope("A", "r1", NewDCScope("A", NewRackScope("B", "r2"))));
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1",
+        detail::NewRackScope("A", "r1", detail::NewDCScope("A", detail::NewRackScope("B", "r2"))));
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     std::vector<std::string> queries;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -545,17 +545,17 @@ TEST(AlternatorLiveNodes, AffinityDeduplicatesRepeatedRacksAndMatchingDatacenter
 }
 
 TEST(AlternatorLiveNodes, AffinityRetainsCustomAggregationForAnEquivalentQuery) {
-    class AggregatingScope final : public RoutingScope {
+    class AggregatingScope final : public detail::RoutingScope {
     public:
         std::string Name() const override { return "custom"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override { return "dc=A"; }
-        RoutingScopePtr Fallback() const override { return nullptr; }
+        detail::RoutingScopePtr Fallback() const override { return nullptr; }
         bool IsCluster() const override { return true; }
     };
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", std::make_shared<AggregatingScope>());
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", std::make_shared<AggregatingScope>());
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     int dc_requests = 0;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -574,18 +574,18 @@ TEST(AlternatorLiveNodes, AffinityRetainsCustomAggregationForAnEquivalentQuery) 
 }
 
 TEST(AlternatorLiveNodes, AffinityRetainsCustomScopesWhoseEquivalentQueriesLaterChange) {
-    class CustomScope final : public RoutingScope {
+    class CustomScope final : public detail::RoutingScope {
     public:
         std::string query = "dc=A";
         std::string Name() const override { return "custom"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override { return query; }
-        RoutingScopePtr Fallback() const override { return nullptr; }
+        detail::RoutingScopePtr Fallback() const override { return nullptr; }
     };
     auto custom = std::make_shared<CustomScope>();
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", custom);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", custom);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     bool changed = false;
     std::vector<std::string> queries;
@@ -608,14 +608,14 @@ TEST(AlternatorLiveNodes, AffinityRetainsCustomScopesWhoseEquivalentQueriesLater
 }
 
 TEST(AlternatorLiveNodes, AffinityDoesNotResolveAnUnusedCustomFallback) {
-    class CountingScope final : public RoutingScope {
+    class CountingScope final : public detail::RoutingScope {
     public:
         mutable int fallback_reads = 0;
-        std::weak_ptr<const RoutingScope> self;
+        std::weak_ptr<const detail::RoutingScope> self;
         std::string Name() const override { return "custom"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override { return "custom=opaque"; }
-        RoutingScopePtr Fallback() const override {
+        detail::RoutingScopePtr Fallback() const override {
             if (++fallback_reads > 2) {
                 throw std::runtime_error("unused self fallback was traversed");
             }
@@ -624,9 +624,9 @@ TEST(AlternatorLiveNodes, AffinityDoesNotResolveAnUnusedCustomFallback) {
     };
     auto scope = std::make_shared<CountingScope>();
     scope->self = scope;
-    Config cfg;
+    detail::Config cfg;
     cfg.routing_scope = scope;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     auto http = std::make_shared<FakeHttpClient>([](const Url&) {
         return HttpResponse{200, R"(["node.local"])"};
     });
@@ -638,26 +638,26 @@ TEST(AlternatorLiveNodes, AffinityDoesNotResolveAnUnusedCustomFallback) {
 }
 
 TEST(AlternatorLiveNodes, AffinityRetainsSeparateCustomFallbackOccurrencesAndResolvedLinks) {
-    class StatefulScope final : public RoutingScope {
+    class StatefulScope final : public detail::RoutingScope {
     public:
         mutable int fallback_reads = 0;
         mutable int query_reads = 0;
-        std::weak_ptr<const RoutingScope> self;
+        std::weak_ptr<const detail::RoutingScope> self;
         std::string Name() const override { return "custom"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override {
             ++query_reads;
             return "custom=opaque";
         }
-        RoutingScopePtr Fallback() const override {
-            return ++fallback_reads == 1 ? self.lock() : NewRackScope("B", "r2");
+        detail::RoutingScopePtr Fallback() const override {
+            return ++fallback_reads == 1 ? self.lock() : detail::NewRackScope("B", "r2");
         }
     };
     auto scope = std::make_shared<StatefulScope>();
     scope->self = scope;
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", scope);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", scope);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         if (url.query == "dc=A&rack=r1") {
@@ -680,23 +680,23 @@ TEST(AlternatorLiveNodes, AffinityRetainsSeparateCustomFallbackOccurrencesAndRes
 }
 
 TEST(AlternatorLiveNodes, AffinityRetriesAnUnresolvedCustomFallbackAfterFailure) {
-    class FailingScope final : public RoutingScope {
+    class FailingScope final : public detail::RoutingScope {
     public:
         mutable int fallback_reads = 0;
         std::string Name() const override { return "custom"; }
         std::string ToString() const override { return "custom"; }
         std::string LocalNodesQuery() const override { return "custom=opaque"; }
-        RoutingScopePtr Fallback() const override {
+        detail::RoutingScopePtr Fallback() const override {
             if (++fallback_reads == 1) {
                 throw std::runtime_error("temporary fallback failure");
             }
-            return NewRackScope("B", "r2");
+            return detail::NewRackScope("B", "r2");
         }
     };
     auto scope = std::make_shared<FailingScope>();
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", scope);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", scope);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         if (url.query == "dc=A&rack=r1") {
@@ -716,7 +716,7 @@ TEST(AlternatorLiveNodes, AffinityRetriesAnUnresolvedCustomFallbackAfterFailure)
 }
 
 TEST(AlternatorLiveNodes, AffinityReusesTheOrdinaryCustomQueryWithoutEvaluatingItAgain) {
-    class CustomScope final : public RoutingScope {
+    class CustomScope final : public detail::RoutingScope {
     public:
         mutable int query_reads = 0;
         std::string Name() const override { return "custom"; }
@@ -724,12 +724,12 @@ TEST(AlternatorLiveNodes, AffinityReusesTheOrdinaryCustomQueryWithoutEvaluatingI
         std::string LocalNodesQuery() const override {
             return ++query_reads % 2 == 1 ? "dc=A" : "dc=B";
         }
-        RoutingScopePtr Fallback() const override { return NewRackScope("A", "r1"); }
+        detail::RoutingScopePtr Fallback() const override { return detail::NewRackScope("A", "r1"); }
     };
     auto scope = std::make_shared<CustomScope>();
-    Config cfg;
+    detail::Config cfg;
     cfg.routing_scope = scope;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     std::vector<std::string> queries;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -748,16 +748,16 @@ TEST(AlternatorLiveNodes, AffinityReusesTheOrdinaryCustomQueryWithoutEvaluatingI
 }
 
 TEST(AlternatorLiveNodes, RepeatedCustomOccurrencesKeepTheirActualOrdinaryQueries) {
-    for (auto mode : {KeyRouteAffinityMode::None, KeyRouteAffinityMode::AnyWrite}) {
+    for (auto mode : {KeyRouteAffinityType::None, KeyRouteAffinityType::AnyWrite}) {
         int queries = 0;
         int fallbacks = 0;
         auto scope = std::make_shared<CallbackRoutingScope>();
-        std::weak_ptr<const RoutingScope> self = scope;
+        std::weak_ptr<const detail::RoutingScope> self = scope;
         scope->query = [&] { return ++queries == 1 ? "dc=A" : "dc=B"; };
-        scope->fallback = [&, self]() -> RoutingScopePtr {
-            return ++fallbacks == 1 ? self.lock() : NewDCScope("C");
+        scope->fallback = [&, self]() -> detail::RoutingScopePtr {
+            return ++fallbacks == 1 ? self.lock() : detail::NewDCScope("C");
         };
-        Config cfg;
+        detail::Config cfg;
         cfg.routing_scope = scope;
         cfg.key_route_affinity.mode = mode;
         cfg.node_health.disabled = true;
@@ -777,17 +777,17 @@ TEST(AlternatorLiveNodes, OrdinaryEdgesEstablishCanonicalOccurrencesWithoutRepla
     int queries = 0;
     int fallbacks = 0;
     auto scope = std::make_shared<CallbackRoutingScope>();
-    std::weak_ptr<const RoutingScope> self = scope;
+    std::weak_ptr<const detail::RoutingScope> self = scope;
     scope->query = [&] { ++queries; return "custom=opaque"; };
-    scope->fallback = [&, self]() -> RoutingScopePtr {
+    scope->fallback = [&, self]() -> detail::RoutingScopePtr {
         if (++fallbacks == 1) {
             return self.lock();
         }
-        return fallbacks == 2 ? NewRackScope("B", "r2") : NewRackScope("C", "r3");
+        return fallbacks == 2 ? detail::NewRackScope("B", "r2") : detail::NewRackScope("C", "r3");
     };
-    Config cfg;
+    detail::Config cfg;
     cfg.routing_scope = scope;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         if (url.query == "dc=B&rack=r2") {
@@ -824,19 +824,19 @@ TEST(AlternatorLiveNodes, CustomOnlyAffinityTracksTheCurrentOrdinaryChild) {
     second->query = [] { return "custom=second"; };
     auto root = std::make_shared<CallbackRoutingScope>();
     root->query = [&] { ++queries; return "custom=root"; };
-    root->fallback = [&]() -> RoutingScopePtr {
+    root->fallback = [&]() -> detail::RoutingScopePtr {
         ++fallbacks;
         if (phase < 0) {
-            return NewRackScope(phase == -2 ? "empty" : "failed", "r0");
+            return detail::NewRackScope(phase == -2 ? "empty" : "failed", "r0");
         }
         if (phase == 2) {
-            return NewRackScope("B", "r2");
+            return detail::NewRackScope("B", "r2");
         }
         return phase == 0 ? first : second;
     };
-    Config cfg;
-    cfg.routing_scope = NewDCScope("prefix", root);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewDCScope("prefix", root);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         if (url.query == "dc=failed&rack=r0") {
@@ -870,11 +870,11 @@ TEST(AlternatorLiveNodes, CustomOnlyAffinityTracksTheCurrentOrdinaryChild) {
 }
 
 TEST(AlternatorLiveNodes, CustomOrdinaryQueriesAreEvaluatedForEachAttemptedSeed) {
-    for (auto mode : {KeyRouteAffinityMode::None, KeyRouteAffinityMode::AnyWrite}) {
+    for (auto mode : {KeyRouteAffinityType::None, KeyRouteAffinityType::AnyWrite}) {
         int queries = 0;
         auto scope = std::make_shared<CallbackRoutingScope>();
         scope->query = [&] { return ++queries == 1 ? "dc=A" : "dc=B"; };
-        Config cfg;
+        detail::Config cfg;
         cfg.routing_scope = scope;
         cfg.key_route_affinity.mode = mode;
         cfg.node_health.disabled = true;
@@ -892,9 +892,9 @@ TEST(AlternatorLiveNodes, AffinityOnlyCustomQueriesKeepLaterSeedReadsDespiteACac
     int queries = 0;
     auto scope = std::make_shared<CallbackRoutingScope>();
     scope->query = [&] { return ++queries == 1 ? "dc=A" : "dc=B"; };
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", scope);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", scope);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     std::vector<std::string> requests;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -915,9 +915,9 @@ TEST(AlternatorLiveNodes, CustomAggregationAndSeedSelectionKeepTheirSeparateGett
     auto scope = std::make_shared<CallbackRoutingScope>();
     scope->cluster = [&] { return ++cluster_reads % 2 == 0; };
     scope->query = [] { return "custom=scope"; };
-    Config cfg;
+    detail::Config cfg;
     cfg.routing_scope = scope;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         return HttpResponse{200, url.host == "seed2.local" ?
@@ -941,9 +941,9 @@ TEST(AlternatorLiveNodes, CustomQueryExceptionsRemainOutsideHttpFailureHandling)
         }
         return "custom=scope";
     };
-    Config cfg;
+    detail::Config cfg;
     cfg.routing_scope = scope;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     auto http = std::make_shared<FakeHttpClient>([&](const Url&) {
         ++requests;
         return HttpResponse{200, R"(["node.local"])"};
@@ -963,10 +963,10 @@ TEST(AlternatorLiveNodes, ReusedCustomEndpointErrorsDoNotReportHealthTwiceAndRet
     int dc_requests = 0;
     auto scope = std::make_shared<CallbackRoutingScope>();
     scope->query = [] { return "dc=A"; };
-    scope->fallback = [] { return NewDCScope("B"); };
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", scope);
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    scope->fallback = [] { return detail::NewDCScope("B"); };
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", scope);
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.consecutive_server_error_threshold = 2;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         if (url.query == "dc=A&rack=r1") {
@@ -990,9 +990,9 @@ TEST(AlternatorLiveNodes, ReusedCustomEndpointErrorsDoNotReportHealthTwiceAndRet
 }
 
 TEST(AlternatorLiveNodes, AffinityFailureRetainsExactSnapshotAndTriesExplicitFallbacks) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1", NewDCScope("B"));
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1", detail::NewDCScope("B"));
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     int phase = 0;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) -> HttpResponse {
@@ -1023,9 +1023,9 @@ TEST(AlternatorLiveNodes, AffinityFailureRetainsExactSnapshotAndTriesExplicitFal
 }
 
 TEST(AlternatorLiveNodes, CapturedSingleAndBatchAffinityPlansSurviveTopologyUpdates) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     bool changed = false;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
@@ -1076,9 +1076,9 @@ TEST(AlternatorLiveNodes, AffinityPlansRetainCapturedCandidatesWhenHealthChanges
     private:
         AlternatorLiveNodes& live_;
     };
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         return HttpResponse{200, url.query == "dc=A" ? R"(["affinity.local"])" : R"(["ordinary.local"])"};
     });
@@ -1100,9 +1100,9 @@ TEST(AlternatorLiveNodes, AffinityPlansRetainCapturedCandidatesWhenHealthChanges
 }
 
 TEST(AlternatorLiveNodes, BatchOrdinaryFallbackSamplesQuarantineOncePerPlan) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.quarantine_success_threshold = 3;
     cfg.node_health.quarantine_traffic_interval = 3;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
@@ -1133,9 +1133,9 @@ TEST(AlternatorLiveNodes, BatchOrdinaryFallbackSamplesQuarantineOncePerPlan) {
 }
 
 TEST(AlternatorLiveNodes, PublicHealthViewsIncludeAffinityOnlyNodesWithoutChangingOrdinaryRouting) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.quarantine_success_threshold = 2;
     cfg.node_health.quarantine_traffic_interval = 1;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
@@ -1159,9 +1159,9 @@ TEST(AlternatorLiveNodes, PublicHealthViewsIncludeAffinityOnlyNodesWithoutChangi
 }
 
 TEST(AlternatorLiveNodes, HealthStateRemainsUntilANodeLeavesBothMemberships) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     int phase = 0;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         if (url.query.empty()) {
@@ -1184,9 +1184,9 @@ TEST(AlternatorLiveNodes, HealthStateRemainsUntilANodeLeavesBothMemberships) {
 }
 
 TEST(AlternatorLiveNodes, QuarantinedAffinityTargetExcludesOrdinaryFallbackForSingleAndBatchPlans) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.quarantine_success_threshold = 3;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         return HttpResponse{200, url.query == "dc=A" ? R"(["affinity.local"])" : R"(["ordinary.local"])"};
@@ -1219,9 +1219,9 @@ TEST(AlternatorLiveNodes, QuarantinedAffinityTargetExcludesOrdinaryFallbackForSi
 }
 
 TEST(AlternatorLiveNodes, AffinityWithoutUsableTargetsFallsBackToOrdinaryRouting) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
         return HttpResponse{200, url.query == "dc=A" ? R"(["affinity.local"])" : R"(["rack.local"])"};
     });
@@ -1240,9 +1240,9 @@ TEST(AlternatorLiveNodes, AffinityWithoutUsableTargetsFallsBackToOrdinaryRouting
 }
 
 TEST(AlternatorLiveNodes, OrdinarySelectionProbesOnlyOrdinaryDownNodes) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("A", "r1");
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("A", "r1");
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     std::vector<std::string> probes;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         if (url.query.empty()) {
@@ -1263,8 +1263,8 @@ TEST(AlternatorLiveNodes, OrdinarySelectionProbesOnlyOrdinaryDownNodes) {
 }
 
 TEST(AlternatorLiveNodes, HealthyTopologyReplacementKeepsProjectedViewsUsable) {
-    Config cfg;
-    cfg.key_route_affinity.mode = KeyRouteAffinityMode::AnyWrite;
+    detail::Config cfg;
+    cfg.key_route_affinity.mode = KeyRouteAffinityType::AnyWrite;
     cfg.node_health.disabled = true;
     std::atomic<int> generation{0};
     auto http = std::make_shared<FakeHttpClient>([&](const Url&) {
@@ -1293,7 +1293,7 @@ TEST(AlternatorLiveNodes, HealthyTopologyReplacementKeepsProjectedViewsUsable) {
 }
 
 TEST(AlternatorLiveNodes, RefreshStressObservesMembershipDuringBlockedDiscovery) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::mutex request_mutex;
@@ -1383,7 +1383,7 @@ TEST(AlternatorLiveNodes, RefreshStressObservesMembershipDuringBlockedDiscovery)
 
 TEST(AlternatorLiveNodes, DnsEntrypointDiscoversDnsNodeRecords) {
     LocalDnsEntrypointServer server(R"(["localhost","node-a.internal"])");
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.port = server.Port();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
@@ -1410,10 +1410,10 @@ TEST(AlternatorLiveNodes, IPv6LiteralDiscoversIPv6NodeRecords) {
         return HttpResponse{200, "[]"};
     });
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "https";
     cfg.port = 8043;
-    cfg.routing_scope = std::make_shared<ClusterScope>();
+    cfg.routing_scope = std::make_shared<detail::ClusterScope>();
     AlternatorLiveNodes nodes({"2001:db8::10"}, cfg, http);
 
     nodes.UpdateLiveNodes();
@@ -1426,8 +1426,8 @@ TEST(AlternatorLiveNodes, IPv6LiteralDiscoversIPv6NodeRecords) {
 }
 
 TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedsAndLearnedPeers) {
-    Config cfg;
-    cfg.routing_scope = NewClusterScope();
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::vector<std::string> requested_hosts;
@@ -1466,8 +1466,8 @@ TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesConfiguredSeedsAndLearnedPeers)
 TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesLearnedPeersAfterSeedFailures) {
     for (const bool fail_all_seeds : {false, true}) {
         SCOPED_TRACE(fail_all_seeds ? "all seeds fail" : "one seed fails");
-        Config cfg;
-        cfg.routing_scope = NewClusterScope();
+        detail::Config cfg;
+        cfg.routing_scope = detail::NewClusterScope();
         cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
         bool seeds_failed = false;
@@ -1506,8 +1506,8 @@ TEST(AlternatorLiveNodes, ClusterScopeRefreshUsesLearnedPeersAfterSeedFailures) 
 }
 
 TEST(AlternatorLiveNodes, ClusterScopeDeduplicatesSeedsAndLearnedPeers) {
-    Config cfg;
-    cfg.routing_scope = NewClusterScope();
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     int requests = 0;
@@ -1524,8 +1524,8 @@ TEST(AlternatorLiveNodes, ClusterScopeDeduplicatesSeedsAndLearnedPeers) {
 }
 
 TEST(AlternatorLiveNodes, ClusterRefreshKeepsDownLearnedPeersForDiscovery) {
-    Config cfg;
-    cfg.routing_scope = NewClusterScope();
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 3;
 
@@ -1555,8 +1555,8 @@ TEST(AlternatorLiveNodes, ClusterRefreshKeepsDownLearnedPeersForDiscovery) {
 }
 
 TEST(AlternatorLiveNodes, ClusterRefreshPreservesQuarantineTrafficSampling) {
-    Config cfg;
-    cfg.routing_scope = NewClusterScope();
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewClusterScope();
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 3;
     cfg.node_health.quarantine_traffic_interval = 2;
@@ -1588,8 +1588,8 @@ TEST(AlternatorLiveNodes, ClusterRefreshPreservesQuarantineTrafficSampling) {
 TEST(AlternatorLiveNodes, ClusterDiscoveryErrorsDoNotPromoteQuarantinedPeers) {
     for (const auto& error : {HttpResponse{403, ""}, HttpResponse{200, "invalid JSON"}}) {
         SCOPED_TRACE(error.status_code);
-        Config cfg;
-        cfg.routing_scope = NewClusterScope();
+        detail::Config cfg;
+        cfg.routing_scope = detail::NewClusterScope();
         cfg.nodes_list_update_period = std::chrono::milliseconds{0};
         cfg.node_health.quarantine_success_threshold = 3;
 
@@ -1629,8 +1629,8 @@ TEST(AlternatorLiveNodes, ClusterDiscoveryReachabilityResetsServerErrorStreaks) 
          }) {
         SCOPED_TRACE(reachable.status_code);
         SCOPED_TRACE(reachable.body);
-        Config cfg;
-        cfg.routing_scope = NewClusterScope();
+        detail::Config cfg;
+        cfg.routing_scope = detail::NewClusterScope();
         cfg.nodes_list_update_period = std::chrono::milliseconds{0};
         cfg.node_health.consecutive_server_error_threshold = 2;
 
@@ -1653,8 +1653,8 @@ TEST(AlternatorLiveNodes, ClusterDiscoveryReachabilityResetsServerErrorStreaks) 
 }
 
 TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyRejectsWrongDatacenter) {
-    Config cfg;
-    cfg.routing_scope = NewDCScope("wrongDC");
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewDCScope("wrongDC");
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
@@ -1668,8 +1668,8 @@ TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyRejectsWrongDatace
 }
 
 TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyAcceptsCorrectDatacenter) {
-    Config cfg;
-    cfg.routing_scope = NewDCScope("datacenter1");
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewDCScope("datacenter1");
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::atomic<int> requests{0};
@@ -1686,8 +1686,8 @@ TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyAcceptsCorrectData
 }
 
 TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyRejectsWrongRack) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("datacenter1", "wrongRack");
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("datacenter1", "wrongRack");
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
@@ -1701,8 +1701,8 @@ TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyRejectsWrongRack) 
 }
 
 TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyAcceptsCorrectRack) {
-    Config cfg;
-    cfg.routing_scope = NewRackScope("datacenter1", "rack1");
+    detail::Config cfg;
+    cfg.routing_scope = detail::NewRackScope("datacenter1", "rack1");
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::atomic<int> requests{0};
@@ -1719,7 +1719,7 @@ TEST(AlternatorLiveNodes, CheckIfRackAndDatacenterSetCorrectlyAcceptsCorrectRack
 }
 
 TEST(AlternatorLiveNodes, CheckRackDatacenterFeatureSupport) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     auto http = std::make_shared<FakeHttpClient>([](const Url& url) {
@@ -1737,7 +1737,7 @@ TEST(AlternatorLiveNodes, CheckRackDatacenterFeatureSupport) {
 }
 
 TEST(AlternatorLiveNodes, FeatureSupportProbeUsesSingleNode) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
 
     std::vector<std::string> requested_hosts;
@@ -1760,7 +1760,7 @@ TEST(AlternatorLiveNodes, FeatureSupportProbeUsesSingleNode) {
 }
 
 TEST(AlternatorLiveNodes, ProbeDownNodesMovesResponsiveNodeToQuarantine) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 2;
 
@@ -1781,7 +1781,7 @@ TEST(AlternatorLiveNodes, ProbeDownNodesMovesResponsiveNodeToQuarantine) {
 }
 
 TEST(AlternatorLiveNodes, QuarantineTrafficIsSampledByConfiguredInterval) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 3;
     cfg.node_health.quarantine_traffic_interval = 2;
@@ -1802,7 +1802,7 @@ TEST(AlternatorLiveNodes, QuarantineTrafficIsSampledByConfiguredInterval) {
 }
 
 TEST(AlternatorLiveNodes, QuarantineHashAssignmentStaysExposedUntilVerified) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 3;
     cfg.node_health.quarantine_traffic_interval = 2;
@@ -1841,7 +1841,7 @@ TEST(AlternatorLiveNodes, QuarantineHashAssignmentStaysExposedUntilVerified) {
 }
 
 TEST(AlternatorLiveNodes, QuarantineHashAssignmentIsRemovedWhenNodeGoesDown) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 3;
     cfg.node_health.quarantine_traffic_interval = 1;
@@ -1867,7 +1867,7 @@ TEST(AlternatorLiveNodes, QuarantineHashAssignmentIsRemovedWhenNodeGoesDown) {
 }
 
 TEST(AlternatorLiveNodes, QuarantinePromotesAfterSuccessfulTraffic) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.quarantine_success_threshold = 2;
 
@@ -1889,7 +1889,7 @@ TEST(AlternatorLiveNodes, QuarantinePromotesAfterSuccessfulTraffic) {
 }
 
 TEST(AlternatorLiveNodes, BackgroundProbesDownNodesPeriodically) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.idle_nodes_list_update_period = std::chrono::milliseconds{0};
     cfg.node_health.down_node_probe_period = std::chrono::milliseconds{10};
@@ -1918,7 +1918,7 @@ TEST(AlternatorLiveNodes, BackgroundProbesDownNodesPeriodically) {
 }
 
 TEST(AlternatorLiveNodes, BackgroundRefreshUsesActivePeriodOnlyAfterActivity) {
-    Config cfg;
+    detail::Config cfg;
     cfg.nodes_list_update_period = std::chrono::milliseconds{10};
     cfg.idle_nodes_list_update_period = std::chrono::hours{1};
     cfg.node_health.down_node_probe_period = std::chrono::milliseconds{0};
@@ -1947,7 +1947,7 @@ TEST(AlternatorLiveNodes, BackgroundRefreshUsesActivePeriodOnlyAfterActivity) {
 }
 
 TEST(AlternatorLiveNodes, RejectsInvalidTlsSessionCacheConfig) {
-    Config cfg;
+    detail::Config cfg;
     cfg.tls_session_cache_size = 0;
 
     auto http = std::make_shared<FakeHttpClient>([](const Url&) {
@@ -1958,7 +1958,7 @@ TEST(AlternatorLiveNodes, RejectsInvalidTlsSessionCacheConfig) {
 }
 
 TEST(AlternatorLiveNodes, RejectsDuplicateContentEncodingDecoders) {
-    Config cfg;
+    detail::Config cfg;
     cfg.content_encoding_decoders = {
         std::make_shared<PassthroughContentEncodingDecoder>(std::vector<std::string>{"br"}),
         std::make_shared<PassthroughContentEncodingDecoder>(std::vector<std::string>{"BR"}),
@@ -1972,7 +1972,7 @@ TEST(AlternatorLiveNodes, RejectsDuplicateContentEncodingDecoders) {
 }
 
 TEST(AlternatorLiveNodes, RejectsEmptyContentEncodingDecoderEncoding) {
-    Config cfg;
+    detail::Config cfg;
     cfg.content_encoding_decoders = {
         std::make_shared<PassthroughContentEncodingDecoder>(std::vector<std::string>{""}),
     };
@@ -1985,7 +1985,7 @@ TEST(AlternatorLiveNodes, RejectsEmptyContentEncodingDecoderEncoding) {
 }
 
 TEST(AlternatorLiveNodes, AcceptsCustomContentEncodingDecoder) {
-    Config cfg;
+    detail::Config cfg;
     cfg.content_encoding_decoders = {std::make_shared<PassthroughContentEncodingDecoder>()};
 
     auto http = std::make_shared<FakeHttpClient>([](const Url&) {
@@ -1993,4 +1993,35 @@ TEST(AlternatorLiveNodes, AcceptsCustomContentEncodingDecoder) {
     });
 
     EXPECT_NO_THROW(AlternatorLiveNodes({"node1.local"}, cfg, http));
+}
+
+TEST(AlternatorLiveNodes, ConsumesPublicConfigurationAndItsDiscoveryTimeout) {
+    std::vector<std::string> queries;
+    auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
+        queries.push_back(url.query);
+        return HttpResponse{200, url.query == "dc=dc1" ? R"(["learned-node"])" : "[]"};
+    });
+    auto config = AlternatorConfig::builder().seed_hosts({"seed-node"}).port(8043)
+        .routing_scope(RoutingScope::from_rack("dc1", "rack1").with_fallback(RoutingScope::from_datacenter("dc1")))
+        .timeout_config(std::chrono::milliseconds{999}).discovery_timeout(std::chrono::milliseconds{123}).build();
+    AlternatorLiveNodes nodes(config, http);
+    nodes.UpdateLiveNodes();
+    EXPECT_EQ(queries, (std::vector<std::string>{"dc=dc1&rack=rack1", "dc=dc1"}));
+    EXPECT_EQ(nodes.NextNode().ToString(), "http://learned-node:8043");
+    EXPECT_EQ(nodes.GetConfig().http_client_timeout, std::chrono::milliseconds{123});
+}
+
+TEST(AlternatorLiveNodes, PublicConfigurationDisablesDiscoveryAndKeepsFirstSeed) {
+    auto http = std::make_shared<FakeHttpClient>([](const Url&) -> HttpResponse {
+        ADD_FAILURE() << "without_discovery must never issue a discovery or probe request";
+        return {500, ""};
+    });
+    auto config = AlternatorConfig::builder().seed_hosts({"z-first", "a-second"}).without_discovery().build();
+    AlternatorLiveNodes nodes(config, http);
+    nodes.Start();
+    nodes.UpdateLiveNodes();
+    EXPECT_EQ(nodes.NextNode().host, "z-first");
+    nodes.ReportNodeResult(nodes.NextNode(), NodeHealthObservation::ConnectionFailure);
+    EXPECT_EQ(nodes.NextNode().host, "z-first");
+    nodes.Stop();
 }

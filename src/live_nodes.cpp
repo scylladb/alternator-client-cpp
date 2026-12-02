@@ -131,7 +131,7 @@ std::vector<std::string> ParseJsonStringArray(const std::string& body) {
     return out;
 }
 
-std::vector<Url> ToUrls(const std::vector<std::string>& nodes, const Config& config) {
+std::vector<Url> ToUrls(const std::vector<std::string>& nodes, const detail::Config& config) {
     std::vector<Url> urls;
     urls.reserve(nodes.size());
     for (const auto& node : nodes) {
@@ -161,7 +161,7 @@ std::vector<Url> MergeNodes(std::vector<Url> first, std::vector<Url> second) {
     return SortAndDedupeNodes(std::move(first));
 }
 
-std::pair<std::string, bool> DiscoveryOperation(const RoutingScope& scope) {
+std::pair<std::string, bool> DiscoveryOperation(const detail::RoutingScope& scope) {
     const bool cluster_scope = scope.IsCluster();
     return {scope.LocalNodesQuery(), cluster_scope};
 }
@@ -176,17 +176,25 @@ bool QuarantinedNodeIsFirstForHash(const Url& node,
 
 } // namespace
 
+AlternatorLiveNodes::AlternatorLiveNodes(const AlternatorConfig& config, std::shared_ptr<HttpClient> http_client)
+    : AlternatorLiveNodes(config.seed_hosts(), config.discovery_settings(), std::move(http_client)) {}
+
 AlternatorLiveNodes::AlternatorLiveNodes(std::vector<std::string> initial_nodes,
-                                         Config config,
+                                         detail::Config config,
                                          std::shared_ptr<HttpClient> http_client)
     : config_(std::move(config))
     , http_client_(std::move(http_client))
     , health_store_(nullptr) {
-    ValidateConfig(config_);
+    detail::ValidateConfig(config_);
     if (initial_nodes.empty()) {
         throw std::invalid_argument("initial_nodes cannot be empty");
     }
-    if (config_.key_route_affinity.mode != KeyRouteAffinityMode::None) {
+    if (config_.without_discovery) {
+        initial_nodes.resize(1);
+        config_.node_health.disabled = true;
+        config_.key_route_affinity.mode = KeyRouteAffinityType::None;
+    }
+    if (config_.key_route_affinity.mode != KeyRouteAffinityType::None) {
         AppendAffinityScopes(config_.routing_scope);
     }
     if (!http_client_) {
@@ -209,15 +217,15 @@ AlternatorLiveNodes::AlternatorLiveNodes(std::vector<std::string> initial_nodes,
     }
 }
 
-void AlternatorLiveNodes::AppendAffinityScopes(RoutingScopePtr scope) {
+void AlternatorLiveNodes::AppendAffinityScopes(detail::RoutingScopePtr scope) {
     for (; scope; scope = scope->Fallback()) {
         auto affinity_scope = scope;
-        if (const auto* rack = dynamic_cast<const RackScope*>(scope.get())) {
-            affinity_scope = NewDCScope(rack->Datacenter());
+        if (const auto* rack = dynamic_cast<const detail::RackScope*>(scope.get())) {
+            affinity_scope = detail::NewDCScope(rack->Datacenter());
             affinity_has_rack_ = true;
         }
-        const bool fixed_scope = dynamic_cast<const DatacenterScope*>(affinity_scope.get()) != nullptr ||
-            dynamic_cast<const ClusterScope*>(affinity_scope.get()) != nullptr;
+        const bool fixed_scope = dynamic_cast<const detail::DatacenterScope*>(affinity_scope.get()) != nullptr ||
+            dynamic_cast<const detail::ClusterScope*>(affinity_scope.get()) != nullptr;
         std::optional<ScopeOperation> operation;
         if (fixed_scope) {
             operation = DiscoveryOperation(*affinity_scope);
@@ -230,7 +238,7 @@ void AlternatorLiveNodes::AppendAffinityScopes(RoutingScopePtr scope) {
     }
 }
 
-void AlternatorLiveNodes::ResolveAffinityFallback(std::size_t index, RoutingScopePtr fallback) {
+void AlternatorLiveNodes::ResolveAffinityFallback(std::size_t index, detail::RoutingScopePtr fallback) {
     AppendAffinityScopes(std::move(fallback));
     affinity_scopes_[index].fallback_resolved = true;
 }
@@ -240,6 +248,7 @@ AlternatorLiveNodes::~AlternatorLiveNodes() {
 }
 
 Url AlternatorLiveNodes::NextNode() {
+    if (config_.without_discovery) { return initial_nodes_.front(); }
     MarkActivity();
 
     auto candidates = GetActiveNodes();
@@ -322,6 +331,7 @@ std::vector<Url> AlternatorLiveNodes::GetDownNodes() const {
 }
 
 void AlternatorLiveNodes::UpdateLiveNodes() {
+    if (config_.without_discovery) { return; }
     std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
 
     DiscoveryResults results;
@@ -332,7 +342,7 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
     }
 
     if (!affinity_has_rack_ && std::any_of(results.ordinary_scopes.begin(), results.ordinary_scopes.end(),
-            [](const auto& scope) { return dynamic_cast<const RackScope*>(scope.get()) != nullptr; })) {
+            [](const auto& scope) { return dynamic_cast<const detail::RackScope*>(scope.get()) != nullptr; })) {
         for (std::size_t i = 0; i + 1 < results.ordinary_scopes.size(); ++i) {
             if (!affinity_scopes_[i].fallback_resolved) {
                 ResolveAffinityFallback(i, results.ordinary_scopes[i + 1]);
@@ -409,6 +419,7 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
 }
 
 void AlternatorLiveNodes::Start() {
+    if (config_.without_discovery) { return; }
     std::lock_guard<std::mutex> lock(background_mutex_);
     if (background_started_) {
         return;
@@ -500,7 +511,7 @@ bool AlternatorLiveNodes::CheckIfRackDatacenterFeatureIsSupported() {
     return hosts_with_fake_rack.size() != hosts_without_rack.size();
 }
 
-const Config& AlternatorLiveNodes::GetConfig() const {
+const detail::Config& AlternatorLiveNodes::GetConfig() const {
     return config_;
 }
 
@@ -555,7 +566,7 @@ std::vector<Url> AlternatorLiveNodes::GetAffinityNodesForScope(std::size_t index
     return GetNodesForScope(*scope, &results, true);
 }
 
-std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const RoutingScope& scope,
+std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScope& scope,
                                                    DiscoveryResults* results,
                                                    bool reuse_endpoints) {
     const bool cluster_scope = scope.IsCluster();

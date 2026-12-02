@@ -15,14 +15,27 @@
  */
 
 #include <iostream>
-
-#include <scylladb/alternator/live_nodes.h>
+#include <aws/core/Aws.h>
+#include <scylladb/alternator/alternator_client.h>
 
 int main() {
-    scylladb::alternator::Config cfg;
-    cfg.port = 8080;
-
-    scylladb::alternator::AlternatorLiveNodes nodes({"127.0.0.1"}, cfg);
-    const auto node = nodes.NextNode();
-    std::cout << node.ToString() << '\n';
+    using namespace scylladb::alternator;
+    auto options = AlternatorClient::sdk_options();
+    Aws::InitAPI(options);
+    int status = 0;
+    {
+        const auto config = AlternatorConfig::builder().seed_hosts({"127.0.0.1"}).port(8080).build();
+        const auto client = AlternatorClient::from_conf(config);
+        const auto result = client.list_tables();
+        if (result.IsSuccess()) {
+            for (const auto& table : result.GetResult().GetTableNames()) {
+                std::cout << table << '\n';
+            }
+        } else {
+            std::cerr << result.GetError().GetMessage() << '\n';
+            status = 1;
+        }
+    }
+    Aws::ShutdownAPI(options);
+    return status;
 }

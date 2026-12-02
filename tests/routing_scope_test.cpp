@@ -21,9 +21,9 @@
 using namespace scylladb::alternator;
 
 TEST(RoutingScope, FormatsQueriesAndFallbacks) {
-    auto cluster = NewClusterScope();
-    auto dc = NewDCScope("dc1", cluster);
-    auto rack = NewRackScope("dc1", "rack1", dc);
+    auto cluster = detail::NewClusterScope();
+    auto dc = detail::NewDCScope("dc1", cluster);
+    auto rack = detail::NewRackScope("dc1", "rack1", dc);
 
     EXPECT_EQ(cluster->Name(), "Cluster");
     EXPECT_EQ(cluster->ToString(), "Cluster()");

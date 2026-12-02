@@ -97,8 +97,11 @@ if(ALTERNATOR_CLIENT_CPP_ENABLE_AWS)
     find_package(AWSSDK QUIET COMPONENTS dynamodb)
     if(AWSSDK_FOUND)
         add_library(alternator_client_cpp_aws
-            src/aws_dynamodb_helper.cpp)
+            src/aws_dynamodb_helper.cpp
+            src/alternator_client.cpp)
         add_library(ScyllaDB::alternator_client_cpp_aws ALIAS alternator_client_cpp_aws)
+        add_executable(alternator_client_cpp_example examples/basic.cpp)
+        target_link_libraries(alternator_client_cpp_example PRIVATE alternator_client_cpp_aws)
         target_compile_features(alternator_client_cpp_aws PUBLIC cxx_std_17)
         target_include_directories(alternator_client_cpp_aws
             PUBLIC

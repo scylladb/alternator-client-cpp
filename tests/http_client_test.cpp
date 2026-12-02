@@ -365,7 +365,7 @@ bool LocalhostHasAddressFamily(int family) {
 TEST(HttpClient, PerformsPlainHttpGet) {
     LocalHttpServer server;
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     CurlHttpClient client(cfg);
 
@@ -380,7 +380,7 @@ TEST(HttpClient, PerformsPlainHttpGet) {
 TEST(HttpClient, PerformsPlainHttpGetOverIPv6Literal) {
     LocalHttpServer server("[\"::1\"]", {}, AF_INET6);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     CurlHttpClient client(cfg);
     const auto url = Url("http", "::1", server.Port()).WithPathAndQuery("/localnodes");
@@ -400,7 +400,7 @@ TEST(HttpClient, DualStackDnsFallsBackToReachableIPv4) {
     }
     LocalHttpServer server;
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.connect_timeout = std::chrono::milliseconds(500);
     CurlHttpClient client(cfg);
@@ -414,7 +414,7 @@ TEST(HttpClient, DualStackDnsFallsBackToReachableIPv6) {
     }
     LocalHttpServer server("[\"::1\"]", {}, AF_INET6);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.connect_timeout = std::chrono::milliseconds(500);
     CurlHttpClient client(cfg);
@@ -427,7 +427,7 @@ TEST(HttpClient, RequestsAndDecodesGzipResponse) {
     const std::string body = "[\"node1.local\"]";
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
     CurlHttpClient client(cfg);
@@ -442,10 +442,10 @@ TEST(HttpClient, RequestsAndDecodesGzipResponse) {
 #endif
 }
 
-TEST(HttpClient, GzipRequestCompressorRoundTripsWithZlibDecoder) {
+TEST(HttpClient, ZlibRequestCompressorRoundTripsWithZlibDecoder) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     const std::string body = R"({"TableName":"orders","Limit":10})";
-    const GzipRequestCompressor compressor(0);
+    const ZlibRequestCompressor compressor(0);
     const ZlibContentEncodingDecoder decoder({"gzip"});
     std::istringstream input(body);
     std::ostringstream output;
@@ -458,10 +458,10 @@ TEST(HttpClient, GzipRequestCompressorRoundTripsWithZlibDecoder) {
 #endif
 }
 
-TEST(HttpClient, GzipRequestCompressorSkipsBodiesBelowMinimumSize) {
+TEST(HttpClient, ZlibRequestCompressorSkipsBodiesBelowMinimumSize) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     const std::string body = R"({"TableName":"orders"})";
-    const GzipRequestCompressor compressor(1024);
+    const ZlibRequestCompressor compressor(1024);
     std::istringstream input(body);
     std::ostringstream output;
 
@@ -477,7 +477,7 @@ TEST(HttpClient, CanUseExplicitZlibContentEncodingDecoder) {
     const std::string body = "[\"node1.local\"]";
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
     CurlHttpClient client(cfg);
@@ -497,7 +497,7 @@ TEST(HttpClient, CanAdvertiseZlibContentEncodingSubset) {
     const std::string body = "[\"node1.local\"]";
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {
         std::make_shared<ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
@@ -520,7 +520,7 @@ TEST(HttpClient, RequestsAndDecodesDeflateResponse) {
     const std::string body = "[\"node1.local\"]";
     LocalHttpServer server(CompressBody(body, MAX_WBITS), "deflate");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
     CurlHttpClient client(cfg);
@@ -539,7 +539,7 @@ TEST(HttpClient, CanAdvertiseGzipAndCustomZstdResponseEncodings) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     LocalHttpServer server("encoded-body", "zstd");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {
         std::make_shared<ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
@@ -561,7 +561,7 @@ TEST(HttpClient, CanAdvertiseGzipAndCustomZstdResponseEncodings) {
 TEST(HttpClient, RejectsUnacceptedResponseEncoding) {
     LocalHttpServer server("encoded", "deflate");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {std::make_shared<TestContentEncodingDecoder>(std::vector<std::string>{"gzip"})};
     CurlHttpClient client(cfg);
@@ -574,7 +574,7 @@ TEST(HttpClient, RejectsUnacceptedResponseEncoding) {
 TEST(HttpClient, UsesCustomContentEncodingDecoder) {
     LocalHttpServer server("encoded-body", "br");
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.content_encoding_decoders = {std::make_shared<TestContentEncodingDecoder>()};
     CurlHttpClient client(cfg);
@@ -599,7 +599,7 @@ TEST(HttpClient, RejectsUnsupportedZlibResponseEncoding) {
 TEST(HttpClient, DoesNotAdvertiseResponseCompressionByDefault) {
     LocalHttpServer server;
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     CurlHttpClient client(cfg);
 
@@ -614,7 +614,7 @@ TEST(HttpClient, ReusesDiscoveryConnectionByDefaultWithCurl) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL
     CountingHttpServer server(2, true);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.reuse_discovery_connections = true;
     CurlHttpClient client(cfg);
@@ -635,7 +635,7 @@ TEST(HttpClient, ReusesDiscoveryConnectionAfterRepeatedNonSuccessResponsesWithCu
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL
     CountingHttpServer server(std::vector<int>{500, 503, 200}, true);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.reuse_discovery_connections = true;
     CurlHttpClient client(cfg);
@@ -657,7 +657,7 @@ TEST(HttpClient, CanDisableDiscoveryConnectionReuseWithCurl) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL
     CountingHttpServer server(2, false);
 
-    Config cfg;
+    detail::Config cfg;
     cfg.scheme = "http";
     cfg.reuse_discovery_connections = false;
     CurlHttpClient client(cfg);
