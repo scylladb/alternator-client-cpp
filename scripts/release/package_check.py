@@ -30,10 +30,11 @@ def run(*args):
     subprocess.run(list(map(str, args)), check=True)
 
 
-def check(ref, value):
+def check(ref, value, candidate=None):
     with tempfile.TemporaryDirectory(prefix="release-package-check-") as temp:
         root = Path(temp)
-        archives = lifecycle.package(ref, value, root)
+        archives = ([Path(candidate) / ("alternator-client-cpp-" + value + suffix)
+                     for suffix in (".tar.gz", ".zip")] if candidate else lifecycle.package(ref, value, root))
         for number, archive in enumerate(archives):
             extracted = root / f"extract-{number}"
             extracted.mkdir()
@@ -81,10 +82,15 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--plan")
     source.add_argument("--ref", help="Build a stable VERSION tree from this commit for PR CI")
+    parser.add_argument("--candidate", help="Verify the downloaded candidate rather than regenerating archives")
     args = parser.parse_args()
+    if args.candidate and not args.plan:
+        parser.error("--candidate requires --plan")
     if args.plan:
         plan = lifecycle.read_plan(args.plan)
-        check(plan["tree"], plan["version"])
+        if args.candidate:
+            lifecycle.verify_candidate(plan, args.candidate)
+        check(plan["tree"], plan["version"], args.candidate)
     else:
         baseline = lifecycle.oid(args.ref + "^{commit}")
         value = lifecycle.git("show", baseline + ":VERSION").decode().strip().removesuffix("-SNAPSHOT")

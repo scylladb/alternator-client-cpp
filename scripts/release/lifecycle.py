@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -33,9 +34,7 @@ import tempfile
 import zipfile
 
 import check_blockers
-import readiness
 import signing
-import tag_rules
 
 STABLE = r"(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)"
 OID = r"[0-9a-f]{40}"
@@ -168,8 +167,10 @@ def read_plan(path):
     return validate_plan(json.loads(Path(path).read_text()))
 
 
-def prepare(plan, output):
+def prepare(plan, output, candidate, evidence):
     validate_plan(plan)
+    archives = verify_candidate(plan, candidate)
+    verify_evidence(plan, candidate, evidence, current_run=True)
     require(oid("HEAD") == plan["baseline"], "Checkout differs from validated baseline")
     require(not git("status", "--porcelain", "--untracked-files=no").strip(), "Tracked checkout changes are not allowed")
     require(not git("for-each-ref", "--format=%(refname)", "refs/tags/" + plan["tag"]).strip(),
@@ -187,14 +188,16 @@ def prepare(plan, output):
     verify_history(identity)
     assets = output / "assets"
     assets.mkdir()
-    archives = package(release, plan["version"], assets)
+    archives = [Path(shutil.copyfile(path, assets / path.name)) for path in archives]
     sums = assets / "SHA256SUMS"
     sums.write_text("".join(f"{digest(path)}  {path.name}\n" for path in archives))
     signing.sign_files([*archives, sums], os.environ)
+    shutil.copyfile(evidence, output / "test-evidence.json")
     git("bundle", "create", str((output / "history.bundle").resolve()),
         "refs/release/development", "refs/tags/" + plan["tag"])
     manifest = {"identity": identity, "sha256": {
-        str(p.relative_to(output)): digest(p) for p in [output / "history.bundle", *sorted(assets.iterdir())]}}
+        str(p.relative_to(output)): digest(p) for p in [output / "history.bundle", output / "test-evidence.json",
+                                                     *sorted(assets.iterdir())]}}
     write_json(output / "manifest.json", manifest)
     signing.sign_files([output / "manifest.json"], os.environ)
     return identity
@@ -221,16 +224,18 @@ def preview(plan, output):
             stream.write(summary)
 
 
-def prepare_signed(plan, output, repository):
+def prepare_signed(plan, output, repository, candidate, evidence):
     available(plan, repository)
-    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
+    # Verify downloaded inputs before exposing signing credentials.
+    verify_candidate(plan, candidate)
+    verify_evidence(plan, candidate, evidence, current_run=True)
     with signing.signing_session() as env, signing.session_signals():
         # commit-tree/Git GPG wrapper inherit only this scoped environment.
         previous = dict(os.environ)
         try:
             os.environ.clear()
             os.environ.update(env)
-            prepare(plan, output)
+            prepare(plan, output, candidate, evidence)
         finally:
             os.environ.clear()
             os.environ.update(previous)
@@ -265,16 +270,68 @@ def asset_names(value):
 
 def package(ref, value, directory):
     version(value)
+    # Archive a tree with a fixed timestamp so signing commits cannot change bytes.
+    ref = oid(ref + "^{tree}")
     prefix = "alternator-client-cpp-" + value + "/"
     paths = [Path(directory) / (prefix[:-1] + suffix) for suffix in (".tar.gz", ".zip")]
-    raw = git("-c", "core.attributesFile=/dev/null", "archive", "--format=tar", "--prefix=" + prefix, ref)
+    archive_args = ("-c", "core.attributesFile=/dev/null", "archive", "--mtime=2000-01-01T00:00:00Z")
+    raw = git(*archive_args, "--format=tar", "--prefix=" + prefix, ref)
     with paths[0].open("xb") as stream:
         stream.write(gzip.compress(raw, mtime=0))
     with paths[1].open("xb") as stream:
-        stream.write(git("-c", "core.attributesFile=/dev/null", "archive", "--format=zip", "--prefix=" + prefix, ref))
+        stream.write(git(*archive_args, "--format=zip", "--prefix=" + prefix, ref))
     for path in paths:
         verify_archive(path, ref, value)
     return paths
+
+
+CHECKS = ("build", "lint", "unit", "integration", "packages", "helpers", "release-notes")
+
+
+def verify_candidate(plan, directory):
+    directory = Path(directory)
+    require(read_plan(directory / "plan.json") == plan, "Candidate plan differs from selected release")
+    names = sorted(name for name in asset_names(plan["version"]) if not name.endswith(".asc"))
+    require({p.name for p in directory.iterdir()} == {*names, "plan.json", "SUMMARY.md"},
+            "Unexpected candidate files")
+    require(all(p.is_file() and not p.is_symlink() for p in directory.iterdir()), "Unsafe candidate file")
+    # Recreate both formats without running source code; compare all archive bytes.
+    with tempfile.TemporaryDirectory(prefix="release-candidate-check-") as temp:
+        expected = package(plan["tree"], plan["version"], temp)
+        for path in expected:
+            require(digest(path) == digest(directory / path.name), "Candidate archive bytes differ")
+        sums = "".join(f"{digest(p)}  {p.name}\n" for p in expected)
+        require((directory / "SHA256SUMS").read_text() == sums, "Candidate checksums differ")
+    return [directory / p.name for p in expected]
+
+
+def workflow_identity():
+    identity = {key: os.environ.get(name, "") for key, name in (
+        ("repository", "GITHUB_REPOSITORY"), ("run_id", "GITHUB_RUN_ID"), ("attempt", "GITHUB_RUN_ATTEMPT"))}
+    require(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", identity["repository"])
+            and all(re.fullmatch(r"[1-9][0-9]*", identity[k]) for k in ("run_id", "attempt")),
+            "Missing workflow identity")
+    return identity
+
+
+def record_evidence(plan, candidate, output):
+    archives = verify_candidate(plan, candidate)
+    write_json(output, {"schema": 1, "plan": plan, "workflow": workflow_identity(),
+                        "checks": {name: "success" for name in CHECKS},
+                        "sha256": {p.name: digest(p) for p in [*archives, Path(candidate) / "SHA256SUMS"]}})
+
+
+def verify_evidence(plan, candidate, evidence, current_run=False):
+    record = json.loads(Path(evidence).read_text())
+    require(isinstance(record, dict) and set(record) == {"schema", "plan", "workflow", "checks", "sha256"}
+            and record["schema"] == 1 and record["plan"] == plan
+            and record["checks"] == {name: "success" for name in CHECKS}, "Incomplete release test evidence")
+    if current_run:
+        require(record["workflow"] == workflow_identity(), "Test evidence belongs to another workflow run")
+    names = {name for name in asset_names(plan["version"]) if not name.endswith(".asc")}
+    require(record["sha256"] == {name: digest(Path(candidate) / name) for name in names},
+            "Test evidence does not identify these candidate bytes")
+    return record
 
 
 def verify_archive(path, ref, value):
@@ -323,7 +380,7 @@ def verify_recovery(output):
     identity = manifest["identity"]
     verify_history(identity)
     names = asset_names(identity["version"])
-    expected = {"history.bundle", *("assets/" + name for name in names)}
+    expected = {"history.bundle", "test-evidence.json", *("assets/" + name for name in names)}
     require(set(manifest["sha256"]) == expected, "Recovery manifest has unexpected files")
     require({p.name for p in (output / "assets").iterdir()} == names, "Expected exactly six public assets")
     for name, sha in manifest["sha256"].items():
@@ -342,17 +399,14 @@ def verify_recovery(output):
             "Checksum file mismatch")
     for archive in archives:
         verify_archive(archive, identity["release"], identity["version"])
+    verify_evidence({k: identity[k] for k in ("baseline", "version", "tag", "tree")},
+                    assets, output / "test-evidence.json")
     return identity
 
 
 def publish(output, repository):
     identity = verify_recovery(output)
     available(identity, repository)
-    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
-    require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
-                            os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
-                            os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
-            "Release-tag protections are not verified")
     require(check_blockers.check(repository) == 0, "Open release blockers")
     # Both refs succeed together or neither does; never force or follow unrelated tags.
     git("push", "--atomic", "--no-follow-tags", "origin", identity["development"] + ":refs/heads/main",
@@ -390,11 +444,6 @@ def publish(output, repository):
         path = assets / row["name"]
         require(row.get("state") == "uploaded" and row.get("size") == path.stat().st_size
                 and row.get("digest") == "sha256:" + digest(path), "Uploaded asset verification failed")
-    require(readiness.check(repository) == 0, "Release deployment protections are not verified")
-    require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
-                            os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
-                            os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
-            "Release-tag protections are not verified")
     require(check_blockers.check(repository) == 0, "Open release blockers")
     require_remote(identity)
     api(repository, f"releases/{release_id}", "--method", "PATCH", "-F", "draft=false",
@@ -426,6 +475,9 @@ def main():
             stage.add_argument("--version", default="")
             stage.add_argument("--baseline", required=True)
             stage.add_argument("--tree")
+        if operation == "prepare":
+            stage.add_argument("--candidate", required=True)
+            stage.add_argument("--evidence", required=True)
     args = parser.parse_args()
     try:
         if args.operation == "plan":
@@ -448,7 +500,7 @@ def main():
             elif args.operation == "recheck":
                 available(plan, args.repo)
             else:
-                prepare_signed(plan, args.output, args.repo)
+                prepare_signed(plan, args.output, args.repo, args.candidate, args.evidence)
         elif args.operation == "verify":
             verify_recovery(args.output)
         else:

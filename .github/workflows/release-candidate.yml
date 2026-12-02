@@ -1,0 +1,146 @@
+# Copyright ScyllaDB, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release candidate
+on:
+  workflow_call:
+    inputs:
+      release-version:
+        type: string
+        default: ''
+      check-blockers:
+        type: boolean
+        default: true
+    outputs:
+      baseline:
+        value: ${{ jobs.package.outputs.baseline }}
+      version:
+        value: ${{ jobs.package.outputs.version }}
+      tree:
+        value: ${{ jobs.package.outputs.tree }}
+      artifact:
+        value: ${{ jobs.package.outputs.artifact }}
+      evidence:
+        value: ${{ jobs.validate.outputs.evidence }}
+permissions:
+  contents: read
+  issues: read
+  pull-requests: read
+jobs:
+  package:
+    name: Package unsigned candidate
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      baseline: ${{ steps.plan.outputs.baseline }}
+      version: ${{ steps.plan.outputs.version }}
+      tree: ${{ steps.plan.outputs.tree }}
+      artifact: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check blockers before preparation
+        if: inputs.check-blockers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/release/check_blockers.py --repo "$GITHUB_REPOSITORY"
+      - name: Select release tree and version
+        id: plan
+        env:
+          RELEASE_VERSION: ${{ inputs.release-version }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/release/lifecycle.py plan \
+            --baseline "$GITHUB_SHA" --version "$RELEASE_VERSION" \
+            --plan "$RUNNER_TEMP/release-plan.json" >> "$GITHUB_OUTPUT"
+      - name: Package candidate before testing
+        run: |
+          python3 scripts/release/guard.py run \
+            python3 scripts/release/lifecycle.py preview \
+            --plan "$RUNNER_TEMP/release-plan.json" --output "$RUNNER_TEMP/release-candidate"
+      - name: Upload immutable unsigned candidate
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-candidate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-candidate/
+          if-no-files-found: error
+          retention-days: 90
+  validate:
+    name: Test downloaded source candidate
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      AWS_SDK_CPP_VERSION: 1.11.844
+      AWS_SDK_CPP_INSTALL_DIR: ${{ github.workspace }}/.deps/aws-sdk-cpp
+      CMAKE_PREFIX_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp
+      LD_LIBRARY_PATH: ${{ github.workspace }}/.deps/aws-sdk-cpp/lib:${{ github.workspace }}/.deps/aws-sdk-cpp/lib64
+    outputs:
+      evidence: release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Preserve launch tools
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-tools"
+          cp scripts/release/*.py scripts/release/publisher.asc "$RUNNER_TEMP/release-tools/"
+      - name: Download exact candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ${{ needs.package.outputs.artifact }}
+          path: ${{ runner.temp }}/release-candidate
+      - name: Install validation dependencies
+        uses: ./.github/actions/setup-dependencies
+      - name: Build and test the extracted candidate
+        env:
+          RELEASE_LOG_DIR: ${{ runner.temp }}/release-logs/validation
+        run: |
+          python3 "$RUNNER_TEMP/release-tools/guard.py" run \
+            python3 "$RUNNER_TEMP/release-tools/validate.py" \
+            --plan "$RUNNER_TEMP/release-candidate/plan.json" \
+            --candidate "$RUNNER_TEMP/release-candidate" \
+            --evidence "$RUNNER_TEMP/test-evidence.json"
+      - name: Recheck remote main and version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 "$RUNNER_TEMP/release-tools/lifecycle.py" recheck \
+            --plan "$RUNNER_TEMP/release-candidate/plan.json"
+      - name: Check blockers after validation
+        if: inputs.check-blockers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 "$RUNNER_TEMP/release-tools/check_blockers.py" --repo "$GITHUB_REPOSITORY"
+      - name: Retain successful test evidence
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/test-evidence.json
+          if-no-files-found: error
+          retention-days: 90
+      - name: Upload sanitized validation logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-validation-logs-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-logs/**/*.log
+          if-no-files-found: ignore
+          retention-days: 90

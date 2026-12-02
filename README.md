@@ -18,7 +18,7 @@ The core target requires C++17. The default discovery HTTP client uses libcurl w
 Stable releases are available on [GitHub Releases](https://github.com/scylladb/alternator-client-cpp/releases).
 Download `alternator-client-cpp-X.Y.Z.tar.gz` or `.zip`, their detached `.asc`
 signatures, and `SHA256SUMS` with its signature from the published release.
-Actions dry-run artifacts are unsigned rehearsal material. Use assets from a
+Actions candidate and dry-run artifacts are unsigned rehearsal material. Use assets from a
 published release for production; a valid signature alone does not establish publication. Both archives extract into
 `alternator-client-cpp-X.Y.Z/` and include source, build files and licenses.
 Verify the public certificate fingerprint from a trusted reviewed revision using

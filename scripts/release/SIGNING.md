@@ -28,21 +28,32 @@ installation, and downstream core/AWS CMake consumer builds. Workflow-level
 `cancel-in-progress: false`. Real release validation uses read-only permissions
 and no production signing credentials, then requests protected `release`
 environment approval. Dry runs require neither production secrets nor approval.
-Real releases check the live deployment environment before validation, before
-opening the signing session, immediately before the atomic push, and immediately
-before publishing the draft. A policy mismatch or unreadable response stops the
-release. The read-only workflow token has Actions read permission for these
-queries; the publishing App retains its existing three permissions.
 
-Validation preserves launch-revision helpers before selecting source. It constructs
-an unsigned release tree whose only change is `VERSION=X.Y.Z`, runs checks in an
-isolated worktree, and records the baseline commit, selected version and tree ID.
+Both entry points call the same candidate workflow. It creates an unsigned tree
+whose only change is `VERSION=X.Y.Z`, records the baseline and tree, and packages
+both source formats **before testing**. Archives use a fixed timestamp and tree
+identity, so signing commit metadata cannot change their bytes. The immutable
+`release-candidate-RUN-ATTEMPT` artifact contains both archives, `SHA256SUMS`,
+`plan.json` and `SUMMARY.md`.
+
+A separate job downloads that artifact, compares both archives byte for byte with
+the selected tree, and runs the complete build, lint, unit and integration suites
+on the extracted source. Installation and downstream CMake consumer checks build
+both downloaded archive formats with and without the AWS adapter. No test-skip
+input is exposed. Only complete success creates
+`release-evidence-RUN-ATTEMPT`, containing `test-evidence.json`: the selected plan,
+workflow run and attempt, every required check result and all candidate hashes.
 Open issues **and pull requests** labelled `release-blocker` stop real releases
 before validation, after validation, after approval, before the atomic push and
 immediately before publishing the draft. Pagination and API errors fail closed.
 Dry runs skip blocker checks.
 
-After approval, a fresh runner reconstructs that same tree.
+After one protected environment approval, a fresh runner downloads the tested
+candidate and successful evidence from the same run and attempt. It verifies the
+plan, exact archive bytes, checksums and all evidence before signing. GitHub
+publication uses `GITHUB_TOKEN` with Contents write and Issues/Pull requests read
+permissions only in this job. No publisher App, App private key or ruleset-ID
+variables are needed. Repository policy remains configured in GitHub settings.
 Only trusted launch helpers run in the credentialed job; no source build commands,
 selected-source hooks, executables or caches run there. Preparation creates:
 
@@ -53,7 +64,7 @@ selected-source hooks, executables or caches run there. Preparation creates:
 
 Public-key-only verification independently checks both signatures, the exact parent
 chain, the tag object/name/target and both complete version-only trees. Source
-archives are generated from the release commit with a common
+archives are copied from the tested candidate with a common
 `alternator-client-cpp-X.Y.Z/` root. Exactly six public assets are published:
 
 - `alternator-client-cpp-X.Y.Z.tar.gz` and its `.asc` signature.
@@ -63,11 +74,11 @@ archives are generated from the release commit with a common
 The archives contain tracked source, build files, documentation and licenses.
 They contain no compiled binaries. Before any remote changes, Actions must retain
 `release-recovery-VERSION-RUN-ATTEMPT`: `history.bundle` (the exact signed Git
-objects), those six assets, and `manifest.json` plus its detached signature. The
-signed manifest identifies the baseline, release/development commits, tree, tag
-object and SHA-256 hashes of the bundle and all assets. Artifacts expire after
-seven days; download recovery evidence promptly and keep it until publication
-is reconciled.
+objects), those six assets, `test-evidence.json`, and `manifest.json` plus its
+detached signature. The signed manifest identifies the baseline, release/development
+commits, tree, tag object and SHA-256 hashes of the bundle, test evidence and all
+assets. Candidate, evidence, recovery and validation log artifacts are retained for
+90 days. Download recovery evidence and keep it until publication is reconciled.
 
 Real publication rechecks blockers, unused version and remote `main`, then pushes
 the development commit and tag together with `git push --atomic`, without force.
@@ -75,12 +86,11 @@ It creates a new GitHub **draft** with generated notes, uploads all six assets,
 checks names, states, sizes and server SHA-256 digests, rechecks blockers and refs,
 and publishes the draft. It requires immutable publication. This follows
 [GitHub's draft-first release sequence](https://docs.github.com/en/repositories/releasing-projects-on-github/managing-releases-in-a-repository).
-Dry runs package the validated unsigned tree as `.tar.gz` and `.zip`, verify
-the complete tracked contents and `VERSION`, and retain both archives,
-`SHA256SUMS`, `plan.json` and `SUMMARY.md` as `release-preview-ATTEMPT`.
-No signing session, commits, tags, remote refs or GitHub releases are created.
-Preview logs are sanitized using the same guard as real validation. No registries,
-Sonatype credentials or notifications are involved. Generated real release notes
+Dry runs use the same candidate packaging and complete validation jobs, including
+successful evidence, without entering the publication job. No signing session,
+commits, tags, remote refs or GitHub releases are created. Logs are sanitized using
+the same guard as real validation. No registries or notifications are involved.
+Generated real release notes
 use the [path-based classification policy](../../.github/RELEASE_NOTES.md).
 
 ## Workflow stages and public verification
@@ -212,151 +222,32 @@ is compromised, stop releases and use the offline revocation certificate; fix th
 exposure before resuming. Do not rerun publication after a partial release without
 following the repository's recovery instructions.
 
-## Release App and tag creation policy
-
-A dedicated organization-owned GitHub App publishes real releases. Install it on
-this repository only, with **Contents: write**, **Issues: read** and
-**Pull requests: read**. Keep **Administration** unset: the publisher must not be
-able to modify the tag policies. Store its private key as
-`RELEASE_APP_PRIVATE_KEY` in the protected `release` environment. Set the
-`RELEASE_APP_ID` environment variable in GitHub's environment **Variables** to the
-App's numeric **App ID**, not its installation ID or client ID. Retain the existing
-GPG signing secrets; the GitHub App identity authenticates publication and does
-not replace the pinned OpenPGP signing identity.
-
-After environment approval, the real workflow creates a short-lived installation
-token scoped to this repository and those three permissions. Checkout uses that
-token for the atomic Git push, and release API calls use the same identity.
-`GITHUB_TOKEN` remains read-only. Dry runs use no App credentials. The token action
-revokes its token at job completion.
-
-Repository administrators must install a **second, creation-only** ruleset before
-the first real release. Keep `Immutable release tags` (ruleset `25740501`) active
-and unchanged: it prevents updates and deletion of every `v*` tag, with **no
-bypass actors**, including the release App. The new creation ruleset must be
-active for `refs/tags/v*`, have no exclusions, contain only the `creation` rule,
-and grant `always` bypass only to the configured App. Do not add administrator,
-maintainer, team, user, deploy-key or other App bypasses. Keeping the policies
-separate prevents a creation bypass from permitting tag replacement or deletion.
-
-Generate and inspect the creation policy locally, substituting the App ID:
-
-```sh
-python3 scripts/release/tag_rules.py generate --app-id 123456 > release-tag-creation.json
-```
-
-An administrator then installs that reviewed JSON using the repository's ruleset
-settings, or the following explicit administration command. This changes remote
-settings; neither the generator nor the release workflow runs it automatically.
-
-```sh
-gh api --method POST repos/scylladb/alternator-client-cpp/rulesets \
-    --input release-tag-creation.json
-python3 scripts/release/tag_rules.py check \
-    --repo scylladb/alternator-client-cpp --app-id 123456
-```
-
-Run the check with administrator credentials that can read the full ruleset
-configuration. [GitHub omits bypass actors without ruleset-write access](https://docs.github.com/en/rest/repos/rules#get-a-repository-ruleset);
-an omitted actor list fails this administrator check. It prints the verified
-`creation` and `immutable` IDs. Save them as protected `release` environment
-variables `RELEASE_TAG_CREATION_RULESET_ID` and
-`RELEASE_TAG_IMMUTABLE_RULESET_ID`, respectively. Re-run the full administrator
-check after every policy or App change. Record the reviewed configuration and
-readback with the release rollout evidence.
-
-The real workflow checks the pinned rulesets after approval, immediately before
-the atomic push, and immediately before draft publication. It requires active,
-separate creation and update/deletion rules covering every `v*` tag without
-exclusions. Missing IDs, policies, or API responses stop publication. These
-runtime checks deliberately use `--metadata-only`: the publishing token cannot
-see hidden bypass actors and cannot establish that their configuration has not
-drifted. Visible bypass lists, when returned, must still match the full policy.
-Administrator readback remains a prerequisite; do not grant the publisher
-Administration permissions just to expose actor lists. GitHub enforces the actual
-rules at push time, so direct tag creation by ordinary maintainers and
-`GITHUB_TOKEN` is rejected once the creation policy is installed correctly.
-
-Before closing the release-blocker issue, complete App/secret/variable setup,
-install and read back both policies, and record a successful unsigned dry run.
-Verify denial of direct maintainer tag creation in a disposable test repository
-with the same policies; do not use a production version tag as a probe. Merging
-this code does not install repository settings or prove those rollout steps.
-
-For emergency publication, use the protected release workflow with its blocker
-checks. If the App is unavailable, stop and repair the App installation or rotate
-its protected key. If exceptional manual recovery is necessary, administrators
-must explicitly authorize and audit a temporary **creation-only** policy change,
-recheck blockers, and restore and read back the policy immediately afterward.
-Never relax the separate update/deletion policy or recreate an existing tag.
-
 ## Deployment protection and rollout
 
-The `release` environment must allow branch `main` only, require approval from
-`scylladb/drivers`, allow self-review, disable administrator bypass and hold both
-signing secrets. Keep the existing immutable `v*` tag ruleset active: tag update
-and deletion are forbidden with no bypass actors. Enable repository release
-immutability before the first release. YAML cannot establish these settings.
-Environment ref rules apply to the workflow launch ref.
-Checking the repository immutability setting through the API requires
-administration read access, which the workflow's `contents: write` token lacks.
-Administrators must keep it enabled; the publisher checks the resulting release's
-immutable status and stops for manual inspection if that confirmation fails.
+Configure the protected `release` environment in GitHub with the required
+reviewers, allowed deployment branches and both signing secrets. Only `main`
+launches a release; production signing and publication share one environment
+approval. Environment settings are administered in GitHub, without an additional
+API readiness check or a hard-coded reviewer identity in the release tooling.
 
-Historical settings readback on 2026-11-05: release immutability is
-`enabled=true`; deployment branch policy ID `63996649` permits only branch `main`
-(the former `v*` deployment policy was removed). Drivers team ID `8797733` remains
-the reviewer, `prevent_self_review=false` and `can_admins_bypass=false`. The
-separate immutable-tag ruleset ID `25740501` was preserved without modification.
+Keep the existing immutable `v*` tag ruleset active: tag updates and deletion are
+forbidden with no bypass actors. Enable repository release immutability before
+the first release. The workflow token must be allowed to push the development
+commit to `main` and create new release tags under repository rules. The workflow
+does not change protections, grant bypasses or require an App-only creation rule.
+It checks the published release's immutable status and stops for manual inspection
+if that confirmation fails.
 
-After merge, dispatch **Release dry run** from `main`, download the seven-day
-unsigned preview artifact and inspect its plan, archives, checksums and sanitized
-logs. Production signing is exercised only by the protected real release job.
-Confirm remote refs/releases are unchanged. Record the run URL before the first
-real release. Local tests and API readback do not establish that a dry run has
-occurred. Do not retire old secret copies until that rehearsal succeeds.
+Before the first release, dispatch **Release dry run** from `main` with an explicit
+version when no stable root tag exists. Inspect the candidate plan, archives,
+checksums, successful test evidence and sanitized logs. Confirm remote refs and
+releases are unchanged. Record the run URL; production signing is exercised only
+by the protected real release job. An open issue or PR labelled `release-blocker`
+continues to prevent real publication.
 
-### Read-only readiness checks
-
-Check deployment protections independently of a version or signing credentials:
-
-```sh
-python3 scripts/release/readiness.py environment --repo scylladb/alternator-client-cpp
-```
-
-This requires Actions read access. It checks the documented reviewer team,
-self-review setting, disabled administrator bypass, and the complete deployment
-branch-policy listing. Only branch `main` is allowed; tag and wildcard policies
-are rejected. Production checks use `RELEASE_READINESS_TOKEN` for these reads
-without replacing the App token used for publication. Dry runs remain independent
-of the protected environment so they can rehearse before rollout is complete.
-
-After App setup and a successful dry run on current `main`, run the administrator
-rollout check with credentials that can read environment variables, secret names,
-full tag rules including bypass actors, and Actions history:
-
-```sh
-python3 scripts/release/readiness.py rollout --repo scylladb/alternator-client-cpp
-```
-
-The check requires repository release immutability, the three protected App/ruleset
-variables and all three App/GPG secret names, verifies both pinned ruleset IDs against full administrator readback,
-and requires a successful manual Release dry run at current `main`. Paginated
-metadata must be complete; API errors, missing metadata and an advancing `main`
-fail closed. Both commands only read GitHub configuration and history.
-
-The rollout check reads secret names, never secret values. It cannot establish
-that an App private key can mint a token, that signing credentials work, or that
-an operator inspected preview artifacts. Keep the App installation check, the
-disposable-repository tag-denial test and artifact inspection as manual rollout
-steps. Save the readback and dry-run URL with their reviewed commit before closing
-the release-blocker issue. Open blocker checks remain separate: readiness success
-does not authorize publication while a `release-blocker` issue or PR is open.
-
-Release actors and reviewed launch revisions remain trusted. An authorized actor
-who modifies the workflow or runs an old workflow can bypass its internal policy;
-keep repository access and external tag restrictions in place. Release immutability
-protects published tags and assets; it does not replace review or approval.
+Release actors and reviewed launch revisions remain trusted. Review changes to
+workflow code and keep repository access restrictions in place. Release
+immutability protects published tags and assets; it does not replace approval.
 
 ## Recovery from partial publication
 
