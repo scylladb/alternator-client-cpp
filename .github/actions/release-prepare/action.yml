@@ -15,6 +15,9 @@
 name: Prepare release
 description: Reconstruct the validated tree and retain verified signed history and assets
 inputs:
+  github-token:
+    description: Repository-scoped release App installation token
+    required: true
   baseline:
     description: Validated baseline commit
     required: true
@@ -44,7 +47,7 @@ runs:
         RELEASE_BASELINE: ${{ inputs.baseline }}
         RELEASE_VERSION: ${{ inputs.release-version }}
         RELEASE_TREE: ${{ inputs.tree }}
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.github-token }}
       run: |
         test "$GITHUB_REF" = refs/heads/main
         test "$(git rev-parse HEAD)" = "$RELEASE_BASELINE"
@@ -54,7 +57,7 @@ runs:
     - name: Prepare signed history and source assets
       shell: bash
       env:
-        GH_TOKEN: ${{ github.token }}
+        GH_TOKEN: ${{ inputs.github-token }}
         RELEASE_GPG_PRIVATE_KEY: ${{ inputs.signing-private-key }}
         RELEASE_GPG_PASSPHRASE: ${{ inputs.signing-passphrase }}
         RELEASE_LOG_DIR: ${{ runner.temp }}/release-logs/preparation

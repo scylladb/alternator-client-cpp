@@ -70,6 +70,17 @@ class VersionTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_missing_tag_protections_stop_before_push_or_release_creation(self):
+        with patch.object(lifecycle, "verify_recovery", return_value={}), \
+                patch.object(lifecycle, "available"), \
+                patch.object(lifecycle.check_blockers, "check", return_value=0), \
+                patch.object(lifecycle.tag_rules, "check", return_value=2), \
+                patch.object(lifecycle, "git") as git, patch.object(lifecycle, "command") as command:
+            with self.assertRaisesRegex(lifecycle.ReleaseError, "Release-tag protections"):
+                lifecycle.publish("recovery", "owner/repo")
+            git.assert_not_called()
+            command.assert_not_called()
+
     def test_paginated_release_lookup_includes_later_drafts(self):
         pages = [[{"tag_name": "v0.0.1"}], [{"tag_name": "v1.2.3", "draft": True}]]
         with patch.object(lifecycle, "api", return_value=pages) as api:
@@ -361,13 +372,14 @@ class LifecycleTests(unittest.TestCase):
             hook.write_text("#!/bin/sh\nwhile read old new ref; do\ncase $ref in refs/tags/*) exit 1;; esac\ndone\n")
             hook.chmod(0o700)
             with patch.object(lifecycle, "releases", return_value=[]), \
-                    patch.object(lifecycle.check_blockers, "check", return_value=0):
+                    patch.object(lifecycle.check_blockers, "check", return_value=0), \
+                    patch.object(lifecycle.tag_rules, "check", return_value=0):
                 with self.assertRaises(lifecycle.ReleaseError):
                     lifecycle.publish(output, "owner/repo")
             self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": identity["baseline"]})
 
     def test_draft_first_publication_and_upload_failures(self):
-        for failure in ("upload", "replaced", "digest", "blocker", "api", None):
+        for failure in ("upload", "replaced", "digest", "blocker", "protections", "api", None):
             with self.subTest(failure=failure), self.repository() as directory:
                 identity, output = self.prepared(directory)
                 lifecycle.git("-c", "tag.gpgSign=false", "-c", "user.name=Local",
@@ -412,7 +424,8 @@ class LifecycleTests(unittest.TestCase):
                 with patch.object(lifecycle, "command", side_effect=command), \
                         patch.object(lifecycle, "api", side_effect=api), \
                         patch.object(lifecycle, "releases", side_effect=release_listing), \
-                        patch.object(lifecycle.check_blockers, "check", side_effect=[0, 1 if failure == "blocker" else 0]):
+                        patch.object(lifecycle.check_blockers, "check", side_effect=[0, 1 if failure == "blocker" else 0]), \
+                        patch.object(lifecycle.tag_rules, "check", side_effect=[0, 2 if failure == "protections" else 0]) as protections:
                     if failure == "replaced":
                         with self.assertRaisesRegex(lifecycle.ReleaseError, "Unexpected draft release"):
                             lifecycle.publish(output, "owner/repo")
@@ -425,6 +438,7 @@ class LifecycleTests(unittest.TestCase):
                                  "refs/tags/" + identity["tag"]: identity["tag_object"]})
                 self.assertIn("--draft", next(row for row in events if "create" in row))
                 self.assertEqual(any("PATCH" in row for row in events), failure is None)
+                self.assertEqual(protections.call_count, 2 if failure in (None, "protections", "blocker") else 1)
                 self.assertFalse(any("--clobber" in row for row in events))
                 self.assertEqual(uploaded_to, [] if failure == "upload" else [123] * 6)
 
@@ -484,6 +498,13 @@ class ValidationTests(unittest.TestCase):
                 for stage in ("before validation", "after validation"):
                     self.assertIn("Check blockers " + stage, validation)
                 self.assertIn("Check blockers after approval", release)
+                self.assertIn("      contents: read", release)
+                self.assertNotIn("permission-administration:", release)
+                self.assertLess(release.index("Create repository-scoped release App token"), release.index("uses: actions/checkout@"))
+                for credential_use in ("token:", "github-token:", "GH_TOKEN:"):
+                    self.assertIn(credential_use + " ${{ steps.release-token.outputs.token }}", release)
+                self.assertNotIn("GH_TOKEN: ${{ github.token }}", release)
+                self.assertLess(release.index("Verify release-tag protections"), release.index("Prepare signed release"))
 
 
 if __name__ == "__main__":

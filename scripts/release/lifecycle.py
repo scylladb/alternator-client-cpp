@@ -34,6 +34,7 @@ import zipfile
 
 import check_blockers
 import signing
+import tag_rules
 
 STABLE = r"(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)"
 OID = r"[0-9a-f]{40}"
@@ -345,6 +346,10 @@ def verify_recovery(output):
 def publish(output, repository):
     identity = verify_recovery(output)
     available(identity, repository)
+    require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
+                            os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
+                            os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
+            "Release-tag protections are not verified")
     require(check_blockers.check(repository) == 0, "Open release blockers")
     # Both refs succeed together or neither does; never force or follow unrelated tags.
     git("push", "--atomic", "--no-follow-tags", "origin", identity["development"] + ":refs/heads/main",
@@ -382,6 +387,10 @@ def publish(output, repository):
         path = assets / row["name"]
         require(row.get("state") == "uploaded" and row.get("size") == path.stat().st_size
                 and row.get("digest") == "sha256:" + digest(path), "Uploaded asset verification failed")
+    require(tag_rules.check(repository, os.environ.get("RELEASE_APP_ID", ""),
+                            os.environ.get("RELEASE_TAG_CREATION_RULESET_ID", ""),
+                            os.environ.get("RELEASE_TAG_IMMUTABLE_RULESET_ID", ""), metadata_only=True) == 0,
+            "Release-tag protections are not verified")
     require(check_blockers.check(repository) == 0, "Open release blockers")
     require_remote(identity)
     api(repository, f"releases/{release_id}", "--method", "PATCH", "-F", "draft=false",
