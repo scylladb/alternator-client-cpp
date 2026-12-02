@@ -184,10 +184,16 @@ cfg.header_optimization =
         });
 ```
 
-Header names are matched case-insensitively. The override is exact except that
-request compression always keeps `Content-Encoding` and `Content-Length` when
-`Config::request_compressor` is set. If the override is set, the helper does
-not add credential or user-agent headers automatically. Applications can provide
+Header names are matched case-insensitively. Both the default and custom allowlists
+always retain `Authorization` and every header named by the request's SigV4
+`SignedHeaders`, including when credentials are supplied directly to the AWS SDK.
+If `Authorization` cannot be parsed, header optimization leaves the headers unchanged.
+This preserves signed header values during filtering; endpoint rewriting and request
+compression still have the signing limitations described above.
+
+Request compression also always keeps `Content-Encoding` and `Content-Length` when
+`Config::request_compressor` is set. A custom allowlist does not add other credential
+or user-agent headers automatically. Applications can provide
 their own implementation by deriving from `HeaderOptimization`:
 
 ```cpp

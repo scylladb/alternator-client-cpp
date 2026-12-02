@@ -420,6 +420,29 @@ std::map<std::string, std::string> RequestHeaders(const std::string& request) {
     return headers;
 }
 
+void ExpectSignedHeadersPreserved(const Aws::Http::HeaderValueCollection& before,
+                                  const std::map<std::string, std::string>& after) {
+    const auto authorization = before.find("authorization");
+    ASSERT_NE(authorization, before.end());
+    const auto received_authorization = after.find("authorization");
+    ASSERT_NE(received_authorization, after.end());
+    EXPECT_EQ(received_authorization->second, std::string(authorization->second.c_str()));
+    const std::string value(authorization->second.c_str());
+    const std::string marker = "SignedHeaders=";
+    const auto start = value.find(marker);
+    ASSERT_NE(start, std::string::npos);
+    const auto end = value.find(',', start);
+    std::istringstream names(value.substr(start + marker.size(), end - start - marker.size()));
+    std::string name;
+    while (std::getline(names, name, ';')) {
+        const auto original = before.find(name.c_str());
+        ASSERT_NE(original, before.end()) << name;
+        const auto received = after.find(name);
+        ASSERT_NE(received, after.end()) << name;
+        EXPECT_EQ(received->second, std::string(original->second.c_str())) << name;
+    }
+}
+
 std::string RequestBody(const std::string& request) {
     const auto header_end = request.find("\r\n\r\n");
     if (header_end == std::string::npos) {
@@ -948,7 +971,7 @@ TEST(AwsDynamoDBHelper, DiscoveredDatacenterAffinityUsesTransportHooksAndCapture
     ASSERT_EQ(server.Requests().size(), 6U);
     for (std::size_t i = 0; i < server.Requests().size(); ++i) {
         EXPECT_EQ(HostHeader(server.Requests()[i]), (i == 2 || i == 3 || i == 5 ? rack : peer).Authority());
-        EXPECT_EQ(RequestHeaders(server.Requests()[i]).count("content-type"), 0U);
+        EXPECT_EQ(RequestHeaders(server.Requests()[i]).count("content-type"), 1U);
     }
     const auto active = helper->Nodes()->GetActiveKeyRouteAffinityNodes();
     EXPECT_EQ(active, std::vector<Url>({rack}));
@@ -1452,7 +1475,11 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryOptimizesSignedRequestHeaders) {
     Aws::Auth::AWSCredentials credentials("alternator", "secret");
     Aws::DynamoDB::DynamoDBClient client(credentials, helper.NewEndpointProvider(), client_config);
 
+    Aws::Http::HeaderValueCollection signed_headers;
     Aws::DynamoDB::Model::ListTablesRequest request;
+    request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+        signed_headers = signed_request.GetHeaders();
+    });
     auto outcome = client.ListTables(request);
     EXPECT_TRUE(outcome.IsSuccess()) << outcome.GetError().GetMessage();
 
@@ -1460,19 +1487,20 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryOptimizesSignedRequestHeaders) {
 
     ASSERT_EQ(server.Requests().size(), 1U);
     const auto headers = RequestHeaders(server.Requests()[0]);
+    ExpectSignedHeadersPreserved(signed_headers, headers);
     EXPECT_NE(headers.find("host"), headers.end());
     EXPECT_NE(headers.find("content-length"), headers.end());
     EXPECT_NE(headers.find("x-amz-target"), headers.end());
     EXPECT_NE(headers.find("authorization"), headers.end());
     EXPECT_NE(headers.find("x-amz-date"), headers.end());
     EXPECT_NE(headers.find("user-agent"), headers.end());
-    EXPECT_EQ(headers.find("content-type"), headers.end());
-    EXPECT_EQ(headers.find("amz-sdk-invocation-id"), headers.end());
-    EXPECT_EQ(headers.find("amz-sdk-request"), headers.end());
-    EXPECT_EQ(headers.find("x-amz-content-sha256"), headers.end());
+    EXPECT_NE(headers.find("content-type"), headers.end());
+    EXPECT_NE(headers.find("amz-sdk-invocation-id"), headers.end());
+    EXPECT_NE(headers.find("amz-sdk-request"), headers.end());
+    EXPECT_NE(headers.find("x-amz-content-sha256"), headers.end());
 }
 
-TEST(AwsDynamoDBHelper, HttpClientFactoryOmitsAuthHeadersWhenCredentialsAreNotConfigured) {
+TEST(AwsDynamoDBHelper, HttpClientFactoryPreservesSigningWithExternalCredentials) {
     KeepAliveSequenceHttpServer server({
         {200, "OK", R"({"TableNames":[]})"},
     });
@@ -1493,10 +1521,14 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryOmitsAuthHeadersWhenCredentialsAreNotCo
         0);
     client_config.version = Aws::Http::Version::HTTP_VERSION_1_1;
 
-    Aws::Auth::AWSCredentials credentials("external", "secret");
+    Aws::Auth::AWSCredentials credentials("external", "secret", "session-token");
     Aws::DynamoDB::DynamoDBClient client(credentials, helper.NewEndpointProvider(), client_config);
 
+    Aws::Http::HeaderValueCollection signed_headers;
     Aws::DynamoDB::Model::ListTablesRequest request;
+    request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+        signed_headers = signed_request.GetHeaders();
+    });
     auto outcome = client.ListTables(request);
     EXPECT_TRUE(outcome.IsSuccess()) << outcome.GetError().GetMessage();
 
@@ -1504,11 +1536,12 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryOmitsAuthHeadersWhenCredentialsAreNotCo
 
     ASSERT_EQ(server.Requests().size(), 1U);
     const auto headers = RequestHeaders(server.Requests()[0]);
+    ExpectSignedHeadersPreserved(signed_headers, headers);
     EXPECT_NE(headers.find("host"), headers.end());
     EXPECT_NE(headers.find("content-length"), headers.end());
     EXPECT_NE(headers.find("x-amz-target"), headers.end());
-    EXPECT_EQ(headers.find("authorization"), headers.end());
-    EXPECT_EQ(headers.find("x-amz-date"), headers.end());
+    EXPECT_NE(headers.find("authorization"), headers.end());
+    EXPECT_NE(headers.find("x-amz-date"), headers.end());
     EXPECT_NE(headers.find("user-agent"), headers.end());
 }
 
@@ -1539,7 +1572,11 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryUsesCustomOptimizedHeaderAllowlist) {
     Aws::Auth::AWSCredentials credentials("alternator", "secret");
     Aws::DynamoDB::DynamoDBClient client(credentials, helper.NewEndpointProvider(), client_config);
 
+    Aws::Http::HeaderValueCollection signed_headers;
     Aws::DynamoDB::Model::ListTablesRequest request;
+    request.SetRequestSignedHandler([&](const Aws::Http::HttpRequest& signed_request) {
+        signed_headers = signed_request.GetHeaders();
+    });
     auto outcome = client.ListTables(request);
     EXPECT_TRUE(outcome.IsSuccess()) << outcome.GetError().GetMessage();
 
@@ -1547,13 +1584,69 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryUsesCustomOptimizedHeaderAllowlist) {
 
     ASSERT_EQ(server.Requests().size(), 1U);
     const auto headers = RequestHeaders(server.Requests()[0]);
+    ExpectSignedHeadersPreserved(signed_headers, headers);
     EXPECT_NE(headers.find("host"), headers.end());
     EXPECT_NE(headers.find("content-length"), headers.end());
     EXPECT_NE(headers.find("x-amz-target"), headers.end());
-    EXPECT_EQ(headers.find("authorization"), headers.end());
-    EXPECT_EQ(headers.find("x-amz-date"), headers.end());
+    EXPECT_NE(headers.find("authorization"), headers.end());
+    EXPECT_NE(headers.find("x-amz-date"), headers.end());
     EXPECT_EQ(headers.find("user-agent"), headers.end());
-    EXPECT_EQ(headers.find("content-type"), headers.end());
+    EXPECT_NE(headers.find("content-type"), headers.end());
+}
+
+TEST(AwsDynamoDBHelper, HeaderOptimizationUsesEachRequestsSignedHeaders) {
+    struct Case {
+        std::string authorization;
+        bool keep_signed;
+        bool keep_unsigned;
+    };
+    const std::vector<Case> cases = {
+        {"", false, false},
+        {"AWS4-HMAC-SHA256 Credential=example, SignedHeaders=host;x-kept;X-Amz-Security-Token, Signature=example", true, false},
+        {"AWS4-HMAC-SHA256 Credential=example, SignedHeaders=host, Signature=example", false, false},
+        {"AWS4-ECDSA-P256-SHA256 Credential=example,\tSignedHeaders=host;x-kept;x-amz-security-token , Signature=example", true, false},
+        {"Bearer example", true, true},
+        {"AWS4-HMAC-SHA256 Credential=SignedHeaders=host, Signature=example", true, true},
+        {"AWS4-HMAC-SHA256 Credential=example, SignedHeaders=, Signature=example", true, true},
+        {"AWS4-HMAC-SHA256 Credential=example, SignedHeaders=host;, Signature=example", true, true},
+        {"AWS4-HMAC-SHA256 Credential=example, SignedHeaders=host;x:invalid, Signature=example", true, true},
+        {"AWS4-HMAC-SHA256 SignedHeaders=host, SignedHeaders=x-kept", true, true},
+    };
+    KeepAliveSequenceHttpServer server(std::vector<SequencedHttpResponse>(cases.size()));
+    auto cfg = DiscoveryTestConfig(server.Port());
+    cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{"Host"});
+    aws::DynamoDBHelper helper({"127.0.0.1"}, cfg);
+    Aws::SDKOptions options;
+    AwsApiGuard api(options);
+    auto factory = helper.NewHttpClientFactory();
+    auto transport = factory->CreateHttpClient(helper.NewClientConfiguration());
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.authorization);
+        auto request = factory->CreateHttpRequest(
+            Aws::String(Url("http", "127.0.0.1", server.Port()).ToString().c_str()),
+            Aws::Http::HttpMethod::HTTP_GET,
+            Aws::Utils::Stream::DefaultResponseStreamFactoryMethod);
+        if (!test_case.authorization.empty()) {
+            request->SetHeaderValue("Authorization", test_case.authorization.c_str());
+        }
+        request->SetHeaderValue("X-Kept", "signed value");
+        request->SetHeaderValue("X-Amz-Security-Token", "session-token");
+        request->SetHeaderValue("X-Unused", "unsigned value");
+        EXPECT_EQ(transport->MakeRequest(request)->GetResponseCode(), Aws::Http::HttpResponseCode::OK);
+        EXPECT_EQ(request->HasHeader("x-kept"), test_case.keep_signed);
+        EXPECT_EQ(request->HasHeader("x-amz-security-token"), test_case.keep_signed);
+        EXPECT_EQ(request->HasHeader("x-unused"), test_case.keep_unsigned);
+        if (!test_case.authorization.empty()) {
+            EXPECT_EQ(request->GetHeaderValue("authorization"), test_case.authorization.c_str());
+        }
+    }
+    server.Wait();
+    ASSERT_EQ(server.Requests().size(), cases.size());
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        const auto headers = RequestHeaders(server.Requests()[i]);
+        EXPECT_EQ(headers.count("x-kept"), cases[i].keep_signed ? 1U : 0U);
+        EXPECT_EQ(headers.count("x-unused"), cases[i].keep_unsigned ? 1U : 0U);
+    }
 }
 
 TEST(AwsDynamoDBHelper, HttpClientFactoryDecodesGzipResponses) {
@@ -1698,7 +1791,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryCompressesGzipRequests) {
     EXPECT_EQ(content_length->second, std::to_string(body.size()));
     EXPECT_EQ(headers.find("transfer-encoding"), headers.end());
     EXPECT_EQ(headers.find("x-amz-content-sha256"), headers.end());
-    EXPECT_EQ(headers.find("content-type"), headers.end());
+    EXPECT_NE(headers.find("content-type"), headers.end());
 
     const auto decoded_body = DecompressBody(body, MAX_WBITS + 16);
     ExpectPutItemRequestBody(decoded_body, std::string(2048, 'x'));
@@ -1751,7 +1844,7 @@ TEST(AwsDynamoDBHelper, HttpClientFactoryDoesNotCompressRequestsBelowMinimumSize
     ASSERT_NE(content_length, headers.end());
     EXPECT_EQ(content_length->second, std::to_string(body.size()));
     EXPECT_EQ(headers.find("transfer-encoding"), headers.end());
-    EXPECT_EQ(headers.find("content-type"), headers.end());
+    EXPECT_NE(headers.find("content-type"), headers.end());
     ExpectPutItemRequestBody(body);
 #else
     GTEST_SKIP() << "zlib support is not enabled";
