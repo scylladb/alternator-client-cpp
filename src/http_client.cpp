@@ -24,12 +24,17 @@
 #include <openssl/ssl.h>
 #endif
 #else
+#include <fcntl.h>
 #include <netdb.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #endif
 
 #include <cstring>
+#include <algorithm>
+#include <cerrno>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -82,7 +87,7 @@ bool CurlUsesOpenSslBackend() {
 
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
 CURLcode ConfigureSslContext(CURL*, void* ssl_context, void* userdata) {
-    const auto* config = static_cast<const Config*>(userdata);
+    const auto* config = static_cast<const detail::Config*>(userdata);
     if (config == nullptr || ssl_context == nullptr) {
         return CURLE_OK;
     }
@@ -103,7 +108,7 @@ CURLcode ConfigureSslContext(CURL*, void* ssl_context, void* userdata) {
 void ConfigureCurlForGet(
     CURL* curl,
     const Url& url,
-    const Config& config,
+    const detail::Config& config,
     std::string& body,
     std::string& response_headers) {
     curl_easy_reset(curl);
@@ -151,7 +156,7 @@ void ConfigureCurlForGet(
 #endif
 }
 
-HttpResponse PerformCurlGet(CURL* curl, const Url& url, const Config& config) {
+HttpResponse PerformCurlGet(CURL* curl, const Url& url, const detail::Config& config) {
     std::string body;
     std::string response_headers;
     ConfigureCurlForGet(curl, url, config, body, response_headers);
@@ -187,7 +192,7 @@ HttpResponse PerformCurlGet(CURL* curl, const Url& url, const Config& config) {
 
 } // namespace
 
-CurlHttpClient::CurlHttpClient(Config config)
+CurlHttpClient::CurlHttpClient(detail::Config config)
     : config_(std::move(config)) {
     EnsureCurlInitialized();
 }
@@ -259,16 +264,50 @@ private:
     int fd_ = -1;
 };
 
-std::string ReadAll(int fd) {
+using Deadline = std::chrono::steady_clock::time_point;
+
+Deadline DeadlineAfter(std::chrono::milliseconds timeout) {
+    const auto now = std::chrono::steady_clock::now();
+    const auto available = std::chrono::duration_cast<std::chrono::milliseconds>(Deadline::max() - now);
+    if (timeout <= std::chrono::milliseconds::zero() || timeout >= available) {
+        return Deadline::max();
+    }
+    return now + timeout;
+}
+
+void WaitForSocket(int fd, short events, Deadline deadline) {
+    for (;;) {
+        int timeout = -1;
+        if (deadline != Deadline::max()) {
+            const auto remaining = deadline - std::chrono::steady_clock::now();
+            if (remaining <= Deadline::duration::zero()) {
+                throw std::runtime_error("HTTP request timed out");
+            }
+            const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(remaining).count();
+            timeout = static_cast<int>(std::min<std::int64_t>(milliseconds, std::numeric_limits<int>::max()));
+        }
+        pollfd ready{fd, events, 0};
+        const auto result = poll(&ready, 1, timeout);
+        if (result > 0) {
+            return;
+        }
+        if (result < 0 && errno != EINTR) {
+            throw std::runtime_error("socket poll failed");
+        }
+    }
+}
+
+std::string ReadAll(int fd, Deadline deadline) {
     std::string data;
     char buffer[4096];
     while (true) {
+        WaitForSocket(fd, POLLIN, deadline);
         const auto n = recv(fd, buffer, sizeof(buffer), 0);
         if (n == 0) {
             break;
         }
         if (n < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             throw std::runtime_error("recv failed");
@@ -278,21 +317,26 @@ std::string ReadAll(int fd) {
     return data;
 }
 
-void SendAll(int fd, const std::string& data) {
+void SendAll(int fd, const std::string& data, Deadline deadline) {
     std::size_t sent = 0;
     while (sent < data.size()) {
-        const auto n = send(fd, data.data() + sent, data.size() - sent, 0);
+        WaitForSocket(fd, POLLOUT, deadline);
+        const auto n = send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
         if (n < 0) {
-            if (errno == EINTR) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             throw std::runtime_error("send failed");
+        }
+        if (n == 0) {
+            throw std::runtime_error("send made no progress");
         }
         sent += static_cast<std::size_t>(n);
     }
 }
 
-FdGuard ConnectTcp(const Url& url) {
+FdGuard ConnectTcp(const Url& url, Deadline request_deadline, std::chrono::milliseconds connect_timeout) {
+    const auto deadline = std::min(request_deadline, DeadlineAfter(connect_timeout));
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
     hints.ai_socktype = SOCK_STREAM;
@@ -311,8 +355,20 @@ FdGuard ConnectTcp(const Url& url) {
             continue;
         }
         FdGuard guard(fd);
-        if (connect(fd, it->ai_addr, it->ai_addrlen) == 0) {
+        if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) {
+            continue;
+        }
+        const auto result = connect(fd, it->ai_addr, it->ai_addrlen);
+        if (result == 0) {
             return guard;
+        }
+        if (errno == EINPROGRESS) {
+            WaitForSocket(fd, POLLOUT, deadline);
+            int error = 0;
+            socklen_t size = sizeof(error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) == 0 && error == 0) {
+                return guard;
+            }
         }
     }
     throw std::runtime_error("connect failed");
@@ -350,7 +406,7 @@ HttpResponse ParseHttpResponse(
 
 } // namespace
 
-CurlHttpClient::CurlHttpClient(Config config)
+CurlHttpClient::CurlHttpClient(detail::Config config)
     : config_(std::move(config)) {}
 
 CurlHttpClient::~CurlHttpClient() = default;
@@ -375,16 +431,17 @@ HttpResponse CurlHttpClient::Get(const Url& url) const {
     }
     request << "\r\n";
 
-    auto fd = ConnectTcp(url);
-    SendAll(fd.get(), request.str());
+    const auto deadline = DeadlineAfter(config_.http_client_timeout);
+    auto fd = ConnectTcp(url, deadline, config_.connect_timeout);
+    SendAll(fd.get(), request.str(), deadline);
     return ParseHttpResponse(
-        ReadAll(fd.get()),
+        ReadAll(fd.get(), deadline),
         config_.content_encoding_decoders);
 }
 
 #endif
 
-std::shared_ptr<HttpClient> NewDefaultHttpClient(const Config& config) {
+std::shared_ptr<HttpClient> NewDefaultHttpClient(const detail::Config& config) {
     return std::make_shared<CurlHttpClient>(config);
 }
 

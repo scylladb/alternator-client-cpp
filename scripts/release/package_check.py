@@ -63,15 +63,15 @@ def check(ref, value, candidate=None):
                     "add_executable(consumer main.cpp)\n"
                     f"target_link_libraries(consumer PRIVATE ScyllaDB::{target})\n")
                 (consumer / "main.cpp").write_text(
-                    "#include <scylladb/alternator/config.h>\n"
+                    "#include <scylladb/alternator/config.h>\n#include <scylladb/alternator/live_nodes.h>\n"
                     "#include <string_view>\n"
-                    + ("#include <aws/core/Aws.h>\n#include <scylladb/alternator/aws/dynamodb_helper.h>\n" if aws else "")
+                    + ("#include <aws/core/Aws.h>\n#include <scylladb/alternator/alternator_client.h>\n" if aws else "")
                     + f'static_assert(std::string_view(SCYLLADB_ALTERNATOR_CLIENT_CPP_VERSION) == "{value}");\n'
-                    + "int main() { scylladb::alternator::Config config; scylladb::alternator::ValidateConfig(config); "
-                    + ("Aws::SDKOptions options; Aws::InitAPI(options); { "
-                       "scylladb::alternator::aws::DynamoDBHelper helper({\"localhost\"}, config); } "
-                       "Aws::ShutdownAPI(options); " if aws else "")
-                    + "return config.port == 0; }\n")
+                    + "int main() { auto config = scylladb::alternator::AlternatorConfig::builder().seed_hosts({\"localhost\"}).build(); "
+                    + ("auto options = scylladb::alternator::AlternatorClient::sdk_options(); Aws::InitAPI(options); { "
+                       "auto client = scylladb::alternator::AlternatorClient::from_conf(config); } "
+                       "Aws::ShutdownAPI(options); " if aws else "scylladb::alternator::AlternatorLiveNodes nodes(config); ")
+                    + "return config.port() == 0; }\n")
                 prefix = str(install) + ";" + os.environ.get("CMAKE_PREFIX_PATH", "")
                 run("cmake", "-S", consumer, "-B", variant / "consumer-build", "-DCMAKE_PREFIX_PATH=" + prefix)
                 run("cmake", "--build", variant / "consumer-build", "--parallel", "2")

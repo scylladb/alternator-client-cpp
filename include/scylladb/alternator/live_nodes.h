@@ -37,8 +37,10 @@ namespace scylladb::alternator {
 
 class AlternatorLiveNodes final : public NodesSource {
 public:
+    explicit AlternatorLiveNodes(const AlternatorConfig& config,
+                                 std::shared_ptr<HttpClient> http_client = nullptr);
     AlternatorLiveNodes(std::vector<std::string> initial_nodes,
-                        Config config = {},
+                        detail::Config config = {},
                         std::shared_ptr<HttpClient> http_client = nullptr);
     ~AlternatorLiveNodes();
 
@@ -68,13 +70,13 @@ public:
     void CheckIfRackAndDatacenterSetCorrectly();
     [[nodiscard]] bool CheckIfRackDatacenterFeatureIsSupported();
 
-    [[nodiscard]] const Config& GetConfig() const;
+    [[nodiscard]] const detail::Config& GetConfig() const;
 
 private:
     using ScopeOperation = std::pair<std::string, bool>;
     struct ScopeOccurrence {
-        RoutingScopePtr original;
-        RoutingScopePtr affinity;
+        detail::RoutingScopePtr original;
+        detail::RoutingScopePtr affinity;
         std::optional<ScopeOperation> operation;
         bool fallback_resolved;
     };
@@ -86,16 +88,16 @@ private:
         // Only the proven common prefix of ordinary and canonical occurrences.
         std::vector<std::vector<Url>> ordinary_nodes;
         // Unknown custom paths become canonical only after ordinary rack discovery.
-        std::vector<RoutingScopePtr> ordinary_scopes;
+        std::vector<detail::RoutingScopePtr> ordinary_scopes;
         std::map<ScopeOperation, DiscoveryOutcome> operations;
         std::map<std::pair<Url, bool>, DiscoveryOutcome> endpoints;
     };
 
-    void AppendAffinityScopes(RoutingScopePtr scope);
-    void ResolveAffinityFallback(std::size_t index, RoutingScopePtr fallback);
+    void AppendAffinityScopes(detail::RoutingScopePtr scope);
+    void ResolveAffinityFallback(std::size_t index, detail::RoutingScopePtr fallback);
     [[nodiscard]] std::vector<Url> FetchLiveNodes(DiscoveryResults& results);
     [[nodiscard]] std::vector<Url> GetAffinityNodesForScope(std::size_t index, DiscoveryResults& results);
-    [[nodiscard]] std::vector<Url> GetNodesForScope(const RoutingScope& scope,
+    [[nodiscard]] std::vector<Url> GetNodesForScope(const detail::RoutingScope& scope,
                                                   DiscoveryResults* results = nullptr,
                                                   bool reuse_endpoints = false);
     [[nodiscard]] std::vector<Url> GetDiscoveryNodesForScope(bool cluster_scope) const;
@@ -116,7 +118,7 @@ private:
     void ScheduleNextRefresh(std::chrono::steady_clock::time_point now);
     void BackgroundLoop();
 
-    Config config_;
+    detail::Config config_;
     std::vector<ScopeOccurrence> affinity_scopes_;
     bool affinity_has_rack_ = false;
     std::shared_ptr<HttpClient> http_client_;

@@ -19,18 +19,15 @@
 #include "http_compression.h"
 
 #include <stdexcept>
+#include <algorithm>
+#include <arpa/inet.h>
 #include <utility>
 
 namespace scylladb::alternator {
 
-std::vector<std::string> DefaultHeaderOptimization::AllowedHeaders(
-    const HeaderOptimizationContext& context) const {
+std::vector<std::string> DefaultHeaderOptimization::AllowedHeaders(const HeaderOptimizationContext& context) const {
     std::vector<std::string> headers = {
-        "Host",
-        "X-Amz-Target",
-        "Content-Length",
-        "Accept-Encoding",
-        "Content-Encoding",
+        "Host", "X-Amz-Target", "Content-Length", "Accept-Encoding", "Content-Encoding",
     };
     if (context.credentials_configured) {
         headers.push_back("Authorization");
@@ -45,12 +42,11 @@ std::vector<std::string> DefaultHeaderOptimization::AllowedHeaders(
 HeaderAllowlistOptimization::HeaderAllowlistOptimization(std::vector<std::string> allowed_headers)
     : allowed_headers_(std::move(allowed_headers)) {}
 
-std::vector<std::string> HeaderAllowlistOptimization::AllowedHeaders(
-    const HeaderOptimizationContext&) const {
+std::vector<std::string> HeaderAllowlistOptimization::AllowedHeaders(const HeaderOptimizationContext&) const {
     return allowed_headers_;
 }
 
-void ValidateConfig(const Config& config) {
+void detail::ValidateConfig(const detail::Config& config) {
     if (config.scheme != "http" && config.scheme != "https") {
         throw std::invalid_argument("scheme must be http or https");
     }
@@ -79,6 +75,119 @@ void ValidateConfig(const Config& config) {
             throw std::invalid_argument("tls_session_timeout must be > 0 when TLS session cache is enabled");
         }
     }
+}
+
+AlternatorBuilder AlternatorConfig::builder() {
+    return AlternatorBuilder();
+}
+AlternatorBuilder AlternatorConfig::to_builder() const {
+    return AlternatorBuilder(*this);
+}
+
+AlternatorBuilder::AlternatorBuilder() {
+    config_.settings_.anonymous_credentials = true;
+    config_.settings_.aws_region = "us-east-1";
+    optimize_headers(true);
+}
+
+detail::Config AlternatorConfig::discovery_settings() const {
+    auto settings = settings_;
+    settings.http_client_timeout = settings.discovery_timeout;
+    return settings;
+}
+
+AlternatorConfig AlternatorBuilder::build() const {
+    detail::ValidateConfig(config_.settings_);
+    auto result = config_;
+    for (auto& host : result.settings_.seed_hosts) {
+        std::string address = host;
+        if (address.size() > 1 && address.front() == '[' && address.back() == ']') {
+            address = address.substr(1, address.size() - 2);
+        }
+        in6_addr ipv6{};
+        const bool is_ipv6 = host.find(':') != std::string::npos;
+        const bool valid_hostname = !host.empty() && std::all_of(host.begin(), host.end(), [](unsigned char c) {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                   (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.';
+        });
+        if (host.find('\0') != std::string::npos ||
+            (is_ipv6 ? inet_pton(AF_INET6, address.c_str(), &ipv6) != 1 : !valid_hostname)) {
+            throw std::invalid_argument("seed_hosts must contain hostnames or IP addresses without URL user-info, a scheme, path or port");
+        }
+        host = std::move(address);
+    }
+    if (config_.discovery_timeout() <= std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument("discovery_timeout must be positive");
+    }
+    if (config_.active_interval() <= std::chrono::milliseconds::zero() ||
+        config_.idle_interval() <= std::chrono::milliseconds::zero()) {
+        throw std::invalid_argument("active_interval and idle_interval must be positive");
+    }
+    if (config_.region().empty()) {
+        throw std::invalid_argument("region must not be empty");
+    }
+    return result;
+}
+
+AlternatorBuilder& AlternatorBuilder::routing_scope(RoutingScope value) {
+    config_.settings_.routing_scope = value.internal();
+    config_.routing_scope_ = std::move(value);
+    return *this;
+}
+
+AlternatorBuilder& AlternatorBuilder::optimize_headers(bool value) {
+    config_.settings_.header_optimization = value ? std::make_shared<DefaultHeaderOptimization>() : nullptr;
+    return *this;
+}
+
+AlternatorBuilder& AlternatorBuilder::set_require_auth(bool value) {
+    if (value && config_.settings_.explicit_no_auth) {
+        throw std::invalid_argument("require_auth and allow_no_auth are mutually exclusive");
+    }
+    config_.settings_.require_auth = value;
+    return *this;
+}
+
+AlternatorBuilder& AlternatorBuilder::allow_no_auth() {
+    if (config_.requires_auth()) {
+        throw std::invalid_argument("require_auth and allow_no_auth are mutually exclusive");
+    }
+    config_.settings_.explicit_no_auth = true;
+    return *this;
+}
+
+CompressionLevel::CompressionLevel(int value) : value_(value) {
+    if (value < -1 || value > 9) {
+        throw std::invalid_argument("compression level must be between -1 and 9");
+    }
+}
+
+RequestCompression RequestCompression::enabled(CompressionAlgorithm algorithm, CompressionLevel level,
+                                               std::uint64_t threshold) {
+    return RequestCompression(std::make_shared<ZlibRequestCompressor>(
+        threshold, level.value(), algorithm == CompressionAlgorithm::Gzip ? "gzip" : "deflate"));
+}
+
+ResponseCompression ResponseCompression::enabled(ResponseCompressionAlgorithm algorithm) {
+    return enabled_many({algorithm});
+}
+
+ResponseCompression ResponseCompression::enabled_many(std::vector<ResponseCompressionAlgorithm> algorithms) {
+    if (algorithms.empty()) {
+        return enabled_all();
+    }
+    std::vector<std::string> encodings;
+    for (auto algorithm : algorithms) {
+        const std::string encoding = algorithm == ResponseCompressionAlgorithm::Gzip ? "gzip" : "deflate";
+        if (std::find(encodings.begin(), encodings.end(), encoding) == encodings.end()) {
+            encodings.push_back(encoding);
+        }
+    }
+    return ResponseCompression({std::make_shared<ZlibContentEncodingDecoder>(std::move(encodings))});
+}
+
+ResponseCompression ResponseCompression::enabled_all() {
+    return enabled_many({ResponseCompressionAlgorithm::Gzip, ResponseCompressionAlgorithm::Deflate});
 }
 
 } // namespace scylladb::alternator

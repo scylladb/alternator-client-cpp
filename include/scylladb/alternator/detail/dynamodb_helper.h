@@ -45,7 +45,7 @@ class HttpClientFactory;
 } // namespace Http
 } // namespace Aws
 
-namespace scylladb::alternator::aws {
+namespace scylladb::alternator::detail {
 
 template <typename RequestT>
 void AttachNodeErrorReporter(RequestT& request, std::shared_ptr<AlternatorLiveNodes> nodes) {
@@ -116,7 +116,7 @@ private:
 class DynamoDBHelper {
 public:
     DynamoDBHelper(std::vector<std::string> initial_nodes,
-                   Config config = {},
+                   detail::Config config = {},
                    std::shared_ptr<HttpClient> discovery_http_client = nullptr);
     ~DynamoDBHelper();
 
@@ -152,7 +152,7 @@ public:
     [[nodiscard]] QueryPlan NewBatchWriteQueryPlan(const std::vector<BatchWriteOperation>& operations) const;
     template <typename RequestT>
     void AttachNodeErrorReporter(RequestT& request) const {
-        ::scylladb::alternator::aws::AttachNodeErrorReporter(request, nodes_);
+        ::scylladb::alternator::detail::AttachNodeErrorReporter(request, nodes_);
     }
     void CheckIfRackAndDatacenterSetCorrectly();
     [[nodiscard]] bool CheckIfRackDatacenterFeatureIsSupported();
@@ -175,14 +175,15 @@ private:
     [[nodiscard]] std::shared_ptr<Aws::DynamoDB::DynamoDBClient> NewDynamoDBForQueryPlan(
         QueryPlan plan, Aws::AmazonWebServiceRequest& request, bool affinity) const;
     [[nodiscard]] std::shared_ptr<Aws::DynamoDB::DynamoDBClient> NewDynamoDBWithEndpointProvider(
-        std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider) const;
+        std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider,
+        const Aws::DynamoDB::DynamoDBClientConfiguration& client_config) const;
 
     std::shared_ptr<AlternatorLiveNodes> nodes_;
-    Config config_;
+    detail::Config config_;
     std::shared_ptr<PartitionKeyMetadata> partition_keys_;
     std::shared_ptr<PartitionKeyDiscoveryState> partition_key_discovery_;
     mutable std::mutex fixed_clients_mutex_;
     mutable std::map<Url, std::shared_ptr<Aws::DynamoDB::DynamoDBClient>> fixed_clients_;
 };
 
-} // namespace scylladb::alternator::aws
+} // namespace scylladb::alternator::detail

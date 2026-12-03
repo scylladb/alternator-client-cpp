@@ -65,11 +65,11 @@ struct ContentEncodingDecoderEntry {
     return static_cast<uInt>(size);
 }
 
-void DeflateBody(std::istream& input, std::ostream& output, int window_bits) {
+void DeflateBody(std::istream& input, std::ostream& output, int window_bits, int level) {
     z_stream stream{};
     const auto init_code = deflateInit2(
         &stream,
-        Z_DEFAULT_COMPRESSION,
+        level,
         Z_DEFLATED,
         window_bits,
         8,
@@ -330,18 +330,21 @@ std::string FindHttpHeaderValue(const std::string& headers, const std::string& n
 
 namespace scylladb::alternator {
 
-GzipRequestCompressor::GzipRequestCompressor(std::uint64_t min_size_bytes)
-    : min_size_bytes_(min_size_bytes) {
+ZlibRequestCompressor::ZlibRequestCompressor(std::uint64_t min_size_bytes, int level, std::string encoding)
+    : min_size_bytes_(min_size_bytes), level_(level), encoding_(std::move(encoding)) {
+    if (level < -1 || level > 9 || (encoding_ != "gzip" && encoding_ != "deflate")) {
+        throw std::invalid_argument("invalid zlib compression level or encoding");
+    }
 #if !SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     throw std::invalid_argument("zlib request encoding is not available");
 #endif
 }
 
-std::string GzipRequestCompressor::ContentEncoding() const {
-    return "gzip";
+std::string ZlibRequestCompressor::ContentEncoding() const {
+    return encoding_;
 }
 
-bool GzipRequestCompressor::Compress(
+bool ZlibRequestCompressor::Compress(
     std::istream& input,
     std::uint64_t input_size,
     std::ostream& output) const {
@@ -349,7 +352,7 @@ bool GzipRequestCompressor::Compress(
     if (input_size < min_size_bytes_) {
         return false;
     }
-    detail::DeflateBody(input, output, MAX_WBITS + 16);
+    detail::DeflateBody(input, output, MAX_WBITS + (encoding_ == "gzip" ? 16 : 0), level_);
     return true;
 #else
     (void)input;
