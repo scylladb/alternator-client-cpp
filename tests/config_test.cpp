@@ -148,6 +148,8 @@ TEST(AlternatorConfig, RejectsUrlSyntaxInSeedHosts) {
         EXPECT_THROW((void)AlternatorConfig::builder().seed_hosts({host}).build(), std::invalid_argument) << host;
     }
     EXPECT_NO_THROW((void)AlternatorConfig::builder().seed_hosts({"node.example", "127.0.0.1", "::1", "[::1]"}).build());
+    EXPECT_EQ(AlternatorConfig::builder().seed_hosts({"[::1]"}).build().seed_hosts(),
+              (std::vector<std::string>{"::1"}));
     for (const auto& host : {std::string("::1\0/path", 9), std::string("[::1\0/path]", 11)}) {
         EXPECT_THROW((void)AlternatorConfig::builder().seed_hosts({host}).build(), std::invalid_argument);
     }

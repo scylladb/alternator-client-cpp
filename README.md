@@ -150,6 +150,9 @@ auto config = AlternatorConfig::builder()
 | `response_compression(...)` | Disabled | Accepted response encodings |
 | `key_route_affinity(...)` | Disabled | Stable coordinators for eligible writes |
 
+Without libcurl, the discovery timeout bounds socket connection, send and receive
+operations. System DNS resolution is synchronous and can exceed that timeout.
+
 Region does not select nodes. Discovery and routing use the seeds, scheme, port,
 and routing scope. Choose a region useful for SDK logs, traces, and signing.
 

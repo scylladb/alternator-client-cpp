@@ -98,7 +98,8 @@ detail::Config AlternatorConfig::discovery_settings() const {
 
 AlternatorConfig AlternatorBuilder::build() const {
     detail::ValidateConfig(config_.settings_);
-    for (const auto& host : config_.seed_hosts()) {
+    auto result = config_;
+    for (auto& host : result.settings_.seed_hosts) {
         std::string address = host;
         if (address.size() > 1 && address.front() == '[' && address.back() == ']') {
             address = address.substr(1, address.size() - 2);
@@ -113,6 +114,7 @@ AlternatorConfig AlternatorBuilder::build() const {
             (is_ipv6 ? inet_pton(AF_INET6, address.c_str(), &ipv6) != 1 : !valid_hostname)) {
             throw std::invalid_argument("seed_hosts must contain hostnames or IP addresses without URL user-info, a scheme, path or port");
         }
+        host = std::move(address);
     }
     if (config_.discovery_timeout() <= std::chrono::milliseconds::zero()) {
         throw std::invalid_argument("discovery_timeout must be positive");
@@ -124,7 +126,7 @@ AlternatorConfig AlternatorBuilder::build() const {
     if (config_.region().empty()) {
         throw std::invalid_argument("region must not be empty");
     }
-    return config_;
+    return result;
 }
 
 AlternatorBuilder& AlternatorBuilder::routing_scope(RoutingScope value) {

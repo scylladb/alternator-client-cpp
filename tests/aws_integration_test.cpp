@@ -158,6 +158,7 @@ void RunDynamoDBOperations(detail::Config cfg, const char* table_name) {
         .timeout_config(cfg.http_client_timeout).connect_timeout(cfg.connect_timeout)
         .request_compression(cfg.request_compressor)
         .response_compression(cfg.content_encoding_decoders)
+        .optimize_headers(true)
         .node_health(cfg.node_health).build();
     auto client = AlternatorClient::from_conf(config);
     DeleteTableIfExists(client, table_name);
@@ -180,7 +181,7 @@ TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttp) {
     RunDynamoDBOperations(IntegrationConfig(IntegrationHttpPort()), "cpp_integration_http");
 }
 
-TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttpWithRequestCompressionAndHeaderOptimization) {
+TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttpWithRequestCompressionAndDefaultHeaderOptimization) {
     REQUIRE_INTEGRATION();
 #if !SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     GTEST_SKIP() << "zlib support is not enabled";
@@ -188,11 +189,6 @@ TEST(AwsDynamoDBIntegration, DynamoDBOperationsHttpWithRequestCompressionAndHead
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.request_compressor = std::make_shared<ZlibRequestCompressor>(0);
-    cfg.header_optimization = std::make_shared<HeaderAllowlistOptimization>(std::vector<std::string>{
-        "Host",
-        "X-Amz-Target",
-        "Content-Length",
-    });
     RunDynamoDBOperations(std::move(cfg), "cpp_integration_http_gzip_request");
 }
 

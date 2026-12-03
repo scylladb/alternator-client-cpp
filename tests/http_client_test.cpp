@@ -31,9 +31,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstring>
-#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
 #include <limits>
-#endif
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -51,7 +49,8 @@ public:
     explicit LocalHttpServer(
         std::string body = "[\"node1.local\"]",
         std::string content_encoding = {},
-        int address_family = AF_INET)
+        int address_family = AF_INET,
+        std::chrono::milliseconds response_delay = {})
         : body_(std::move(body))
         , content_encoding_(std::move(content_encoding)) {
         fd_ = socket(address_family, SOCK_STREAM, 0);
@@ -93,7 +92,7 @@ public:
             throw std::runtime_error("listen failed");
         }
 
-        worker_ = std::thread([this] {
+        worker_ = std::thread([this, response_delay] {
             int client = accept(fd_, nullptr, nullptr);
             if (client < 0) {
                 return;
@@ -104,6 +103,7 @@ public:
             if (n > 0) {
                 request_.assign(buffer, static_cast<std::size_t>(n));
             }
+            std::this_thread::sleep_for(response_delay);
 
             std::ostringstream response;
             response << "HTTP/1.1 200 OK\r\n";
@@ -115,7 +115,7 @@ public:
                      << "\r\n"
                      << body_;
             const auto response_text = response.str();
-            send(client, response_text.data(), response_text.size(), 0);
+            send(client, response_text.data(), response_text.size(), MSG_NOSIGNAL);
             close(client);
         });
     }
@@ -375,6 +375,25 @@ TEST(HttpClient, PerformsPlainHttpGet) {
     EXPECT_EQ(response.body, "[\"node1.local\"]");
     EXPECT_NE(server.Request().find("GET /localnodes?dc=dc1 HTTP/1.1"), std::string::npos);
     EXPECT_EQ(server.Request().find("Accept-Encoding:"), std::string::npos);
+}
+
+TEST(HttpClient, TimesOutWhenPeerDoesNotRespond) {
+    LocalHttpServer server("[]", {}, AF_INET, std::chrono::milliseconds{500});
+    detail::Config cfg;
+    cfg.http_client_timeout = std::chrono::milliseconds{50};
+    CurlHttpClient client(cfg);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_THROW((void)client.Get(Url("http", "127.0.0.1", server.Port())), std::runtime_error);
+    EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds{400});
+}
+
+TEST(HttpClient, VeryLargeTimeoutsDoNotOverflow) {
+    LocalHttpServer server;
+    detail::Config cfg;
+    cfg.http_client_timeout = std::chrono::milliseconds::max();
+    cfg.connect_timeout = std::chrono::milliseconds::max();
+    CurlHttpClient client(cfg);
+    EXPECT_EQ(client.Get(Url("http", "127.0.0.1", server.Port())).status_code, 200);
 }
 
 TEST(HttpClient, PerformsPlainHttpGetOverIPv6Literal) {
