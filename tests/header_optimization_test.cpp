@@ -15,9 +15,12 @@
  */
 
 #include <scylladb/alternator/config.h>
+#include <scylladb/alternator/detail/config.h>
 
 #include <gtest/gtest.h>
 
+#include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -25,9 +28,9 @@ using namespace scylladb::alternator;
 
 namespace {
 
-class TestHeaderOptimization final : public HeaderOptimization {
+class TestHeaderPolicy final : public HeaderOptimizationPolicy {
 public:
-    std::vector<std::string> AllowedHeaders(const HeaderOptimizationContext& context) const override {
+    std::vector<std::string> allowed_headers(const HeaderOptimizationContext& context) const override {
         std::vector<std::string> headers = {"Host"};
         if (context.credentials_configured) {
             headers.push_back("Authorization");
@@ -42,10 +45,13 @@ public:
 } // namespace
 
 TEST(HeaderOptimization, DefaultAllowlistUsesContext) {
-    const DefaultHeaderOptimization optimization;
+    const auto value = HeaderOptimization::enabled();
+    EXPECT_EQ(value.kind(), HeaderOptimization::Kind::Enabled);
+    EXPECT_FALSE(value.custom_policy());
+    const auto& optimization = *detail::ConfigAccess::policy(value);
 
     EXPECT_EQ(
-        optimization.AllowedHeaders({false, false}),
+        optimization.allowed_headers({false, false}),
         std::vector<std::string>({
             "Host",
             "X-Amz-Target",
@@ -54,7 +60,7 @@ TEST(HeaderOptimization, DefaultAllowlistUsesContext) {
             "Content-Encoding",
         }));
     EXPECT_EQ(
-        optimization.AllowedHeaders({true, true}),
+        optimization.allowed_headers({true, true}),
         std::vector<std::string>({
             "Host",
             "X-Amz-Target",
@@ -68,29 +74,52 @@ TEST(HeaderOptimization, DefaultAllowlistUsesContext) {
 }
 
 TEST(HeaderOptimization, FixedAllowlistIgnoresContext) {
-    const HeaderAllowlistOptimization optimization({"Host", "X-Amz-Target"});
+    const auto value = HeaderOptimization::allowlist({"host", "X-Amz-Target", "Content-Length"});
+    EXPECT_EQ(value.kind(), HeaderOptimization::Kind::Allowlist);
+    EXPECT_FALSE(value.custom_policy());
+    const auto& optimization = *detail::ConfigAccess::policy(value);
 
     EXPECT_EQ(
-        optimization.AllowedHeaders({true, true}),
+        optimization.allowed_headers({true, true}),
         std::vector<std::string>({
-            "Host",
+            "host",
             "X-Amz-Target",
+            "Content-Length",
         }));
 }
 
+TEST(HeaderOptimization, AllowlistRejectsListsMissingRequiredHeaders) {
+    EXPECT_THROW((void)HeaderOptimization::allowlist({}), std::invalid_argument);
+    EXPECT_THROW((void)HeaderOptimization::allowlist({"Host", "X-Amz-Target"}), std::invalid_argument);
+    EXPECT_THROW((void)HeaderOptimization::allowlist({"Host", "Content-Length"}), std::invalid_argument);
+    EXPECT_THROW((void)HeaderOptimization::allowlist({"X-Amz-Target", "Content-Length"}), std::invalid_argument);
+}
+
 TEST(HeaderOptimization, SupportsCustomImplementation) {
-    const TestHeaderOptimization optimization;
+    const auto policy = std::make_shared<const TestHeaderPolicy>();
+    EXPECT_TRUE(HeaderOptimization::custom(policy).is_enabled());
+    EXPECT_EQ(HeaderOptimization::custom(policy).kind(), HeaderOptimization::Kind::Custom);
+    EXPECT_EQ(HeaderOptimization::custom(policy).custom_policy(), policy);
+    const auto& optimization = *policy;
 
     EXPECT_EQ(
-        optimization.AllowedHeaders({true, false}),
+        optimization.allowed_headers({true, false}),
         std::vector<std::string>({
             "Host",
             "Authorization",
         }));
     EXPECT_EQ(
-        optimization.AllowedHeaders({false, true}),
+        optimization.allowed_headers({false, true}),
         std::vector<std::string>({
             "Host",
             "User-Agent",
         }));
+}
+
+TEST(HeaderOptimization, NoneDisablesOptimization) {
+    EXPECT_FALSE(HeaderOptimization::disabled().is_enabled());
+    EXPECT_EQ(HeaderOptimization::disabled().kind(), HeaderOptimization::Kind::Disabled);
+    EXPECT_FALSE(detail::ConfigAccess::policy(HeaderOptimization::disabled()));
+    EXPECT_TRUE(HeaderOptimization::enabled().is_enabled());
+    EXPECT_TRUE(HeaderOptimization::allowlist({"Host", "X-Amz-Target", "Content-Length"}).is_enabled());
 }

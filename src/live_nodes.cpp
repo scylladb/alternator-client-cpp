@@ -15,6 +15,8 @@
  */
 
 #include <scylladb/alternator/live_nodes.h>
+#include <scylladb/alternator/detail/http_client.h>
+#include <scylladb/alternator/detail/live_nodes.h>
 
 #include <algorithm>
 #include <cctype>
@@ -29,7 +31,7 @@ namespace {
 class HttpStatusError final : public std::runtime_error {
 public:
     HttpStatusError(const Url& endpoint, long status_code)
-        : std::runtime_error("non-200 response from " + endpoint.ToString())
+        : std::runtime_error("non-200 response from " + endpoint.to_string())
         , status_code(status_code) {}
 
     long status_code = 0;
@@ -135,14 +137,14 @@ std::vector<Url> ToUrls(const std::vector<std::string>& nodes, const detail::Con
     std::vector<Url> urls;
     urls.reserve(nodes.size());
     for (const auto& node : nodes) {
-        urls.emplace_back(config.scheme, node, config.port);
+        urls.emplace_back(detail::SchemeName(config.scheme), node, config.port);
     }
-    return SortAndDedupeNodes(std::move(urls));
+    return sort_and_dedupe_nodes(std::move(urls));
 }
 
 void AppendUniqueNodes(std::vector<Url>& out, std::vector<Url> nodes) {
     for (auto& node : nodes) {
-        if (!node.Empty() && std::find(out.begin(), out.end(), node) == out.end()) {
+        if (!node.empty() && std::find(out.begin(), out.end(), node) == out.end()) {
             out.push_back(std::move(node));
         }
     }
@@ -158,7 +160,7 @@ std::vector<Url> KeepNodesPresentIn(std::vector<Url> nodes, const std::vector<Ur
 
 std::vector<Url> MergeNodes(std::vector<Url> first, std::vector<Url> second) {
     AppendUniqueNodes(first, std::move(second));
-    return SortAndDedupeNodes(std::move(first));
+    return sort_and_dedupe_nodes(std::move(first));
 }
 
 std::pair<std::string, bool> DiscoveryOperation(const detail::RoutingScope& scope) {
@@ -171,53 +173,55 @@ bool QuarantinedNodeIsFirstForHash(const Url& node,
                                    std::int64_t hash) {
     auto candidate_nodes = active_nodes;
     candidate_nodes.push_back(node);
-    return FirstNodeWithSeed(std::move(candidate_nodes), hash) == node;
+    return first_node_with_seed(std::move(candidate_nodes), hash) == node;
 }
 
 } // namespace
 
 AlternatorLiveNodes::AlternatorLiveNodes(const AlternatorConfig& config, std::shared_ptr<HttpClient> http_client)
-    : AlternatorLiveNodes(config.seed_hosts(), config.discovery_settings(), std::move(http_client)) {}
+    : AlternatorLiveNodes(config.seed_hosts(), detail::ConfigAccess::discovery_settings(config), std::move(http_client)) {}
 
 AlternatorLiveNodes::AlternatorLiveNodes(std::vector<std::string> initial_nodes,
                                          detail::Config config,
                                          std::shared_ptr<HttpClient> http_client)
-    : config_(std::move(config))
+    : config_(std::make_unique<detail::Config>(std::move(config)))
     , http_client_(std::move(http_client))
     , health_store_(nullptr) {
-    detail::ValidateConfig(config_);
+    detail::ValidateConfig(*config_, detail::ConfigUse::Discovery);
     if (initial_nodes.empty()) {
         throw std::invalid_argument("initial_nodes cannot be empty");
     }
-    if (config_.without_discovery) {
+    if (config_->discovery.disabled) {
         initial_nodes.resize(1);
-        config_.node_health.disabled = true;
-        config_.key_route_affinity.mode = KeyRouteAffinityType::None;
+        config_->node_health.disabled = true;
+        config_->key_route_affinity.type.reset();
     }
-    if (config_.key_route_affinity.mode != KeyRouteAffinityType::None) {
-        AppendAffinityScopes(config_.routing_scope);
+    if (config_->key_route_affinity.type) {
+        append_affinity_scopes(config_->routing_scope);
     }
     if (!http_client_) {
-        http_client_ = NewDefaultHttpClient(config_);
+        http_client_ = detail::make_default_http_client(*config_);
     }
 
     for (const auto& node : initial_nodes) {
-        initial_nodes_.emplace_back(config_.scheme, node, config_.port);
+        initial_nodes_.emplace_back(detail::SchemeName(config_->scheme), node, config_->port);
     }
-    initial_nodes_ = SortAndDedupeNodes(std::move(initial_nodes_));
+    initial_nodes_ = sort_and_dedupe_nodes(std::move(initial_nodes_));
     live_nodes_ = initial_nodes_;
     known_affinity_nodes_ = initial_nodes_;
-    health_store_ = std::make_unique<NodeHealthStore>(config_.node_health, initial_nodes_);
+    health_store_ = std::make_unique<NodeHealthStore>(
+        detail::ConfigAccess::make<NodeHealthConfig>(std::make_shared<const detail::NodeHealthConfig>(config_->node_health)),
+        initial_nodes_);
     const auto now = std::chrono::steady_clock::now();
     last_activity_ = std::chrono::steady_clock::time_point::min();
-    if (config_.idle_nodes_list_update_period > std::chrono::milliseconds::zero()) {
-        next_update_ = now + config_.idle_nodes_list_update_period;
+    if (config_->discovery.idle_interval > std::chrono::milliseconds::zero()) {
+        next_update_ = now + config_->discovery.idle_interval;
     } else {
         next_update_ = std::chrono::steady_clock::time_point::max();
     }
 }
 
-void AlternatorLiveNodes::AppendAffinityScopes(detail::RoutingScopePtr scope) {
+void AlternatorLiveNodes::append_affinity_scopes(detail::RoutingScopePtr scope) {
     for (; scope; scope = scope->Fallback()) {
         auto affinity_scope = scope;
         if (const auto* rack = dynamic_cast<const detail::RackScope*>(scope.get())) {
@@ -238,35 +242,35 @@ void AlternatorLiveNodes::AppendAffinityScopes(detail::RoutingScopePtr scope) {
     }
 }
 
-void AlternatorLiveNodes::ResolveAffinityFallback(std::size_t index, detail::RoutingScopePtr fallback) {
-    AppendAffinityScopes(std::move(fallback));
+void AlternatorLiveNodes::resolve_affinity_fallback(std::size_t index, detail::RoutingScopePtr fallback) {
+    append_affinity_scopes(std::move(fallback));
     affinity_scopes_[index].fallback_resolved = true;
 }
 
 AlternatorLiveNodes::~AlternatorLiveNodes() {
-    Stop();
+    stop();
 }
 
-Url AlternatorLiveNodes::NextNode() {
-    if (config_.without_discovery) { return initial_nodes_.front(); }
-    MarkActivity();
+Url AlternatorLiveNodes::next_node() {
+    if (config_->discovery.disabled) { return initial_nodes_.front(); }
+    mark_activity();
 
-    auto candidates = GetActiveNodes();
+    auto candidates = active_nodes();
     if (candidates.empty()) {
         std::vector<Url> down_nodes;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            down_nodes = KeepNodesPresentIn(health_store_->GetDownNodes(),
+            down_nodes = KeepNodesPresentIn(health_store_->down_nodes(),
                 live_nodes_.empty() ? initial_nodes_ : live_nodes_);
         }
-        ProbeDownCandidates(down_nodes);
-        candidates = GetActiveNodes();
+        probe_down_candidates(down_nodes);
+        candidates = active_nodes();
     }
 
-    const auto quarantined_nodes = GetQuarantinedOrdinaryNodes();
-    if (ShouldTryQuarantinedNode(candidates.empty(), quarantined_nodes)) {
-        auto quarantined = NextQuarantinedNode(quarantined_nodes);
-        if (!quarantined.Empty()) {
+    const auto quarantined_nodes = quarantined_ordinary_nodes();
+    if (should_try_quarantined_node(candidates.empty(), quarantined_nodes)) {
+        auto quarantined = next_quarantined_node(quarantined_nodes);
+        if (!quarantined.empty()) {
             return quarantined;
         }
     }
@@ -279,7 +283,7 @@ Url AlternatorLiveNodes::NextNode() {
     return candidates[idx];
 }
 
-std::vector<Url> AlternatorLiveNodes::GetNodes() const {
+std::vector<Url> AlternatorLiveNodes::live_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (live_nodes_.empty()) {
         return initial_nodes_;
@@ -287,57 +291,57 @@ std::vector<Url> AlternatorLiveNodes::GetNodes() const {
     return live_nodes_;
 }
 
-std::vector<Url> AlternatorLiveNodes::GetActiveNodes() const {
+std::vector<Url> AlternatorLiveNodes::active_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return KeepNodesPresentIn(health_store_->GetActiveNodes(),
+    return KeepNodesPresentIn(health_store_->active_nodes(),
         live_nodes_.empty() ? initial_nodes_ : live_nodes_);
 }
 
-std::vector<Url> AlternatorLiveNodes::GetActiveKeyRouteAffinityNodes() const {
+std::vector<Url> AlternatorLiveNodes::active_key_route_affinity_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return KeepNodesPresentIn(health_store_->GetActiveNodes(),
+    return KeepNodesPresentIn(health_store_->active_nodes(),
         known_affinity_nodes_.empty() ? initial_nodes_ : known_affinity_nodes_);
 }
 
-std::vector<Url> AlternatorLiveNodes::GetQueryPlanNodes() const {
-    auto candidates = GetActiveNodes();
-    const auto quarantined_nodes = GetQuarantinedOrdinaryNodes();
-    if (ShouldTryQuarantinedNode(candidates.empty(), quarantined_nodes)) {
-        auto quarantined = NextQuarantinedNode(quarantined_nodes);
-        if (!quarantined.Empty()) {
+std::vector<Url> AlternatorLiveNodes::query_plan_nodes() const {
+    auto candidates = active_nodes();
+    const auto quarantined_nodes = quarantined_ordinary_nodes();
+    if (should_try_quarantined_node(candidates.empty(), quarantined_nodes)) {
+        auto quarantined = next_quarantined_node(quarantined_nodes);
+        if (!quarantined.empty()) {
             candidates.push_back(std::move(quarantined));
         }
     }
-    return SortAndDedupeNodes(std::move(candidates));
+    return sort_and_dedupe_nodes(std::move(candidates));
 }
 
-std::vector<Url> AlternatorLiveNodes::GetQueryPlanNodesForHash(std::int64_t hash) const {
+std::vector<Url> AlternatorLiveNodes::query_plan_nodes_for_hash(std::int64_t hash) const {
     std::vector<Url> candidates;
-    auto active_nodes = SortAndDedupeNodes(GetActiveKeyRouteAffinityNodes());
-    auto quarantined = StickyQuarantinedNodeForHash(hash, active_nodes);
-    if (!quarantined.Empty()) {
+    auto active_nodes = sort_and_dedupe_nodes(active_key_route_affinity_nodes());
+    auto quarantined = sticky_quarantined_node_for_hash(hash, active_nodes);
+    if (!quarantined.empty()) {
         candidates.push_back(std::move(quarantined));
     }
     AppendUniqueNodes(candidates, std::move(active_nodes));
     return candidates;
 }
 
-std::vector<Url> AlternatorLiveNodes::GetQuarantinedNodes() const {
-    return health_store_->GetQuarantinedNodes();
+std::vector<Url> AlternatorLiveNodes::quarantined_nodes() const {
+    return health_store_->quarantined_nodes();
 }
 
-std::vector<Url> AlternatorLiveNodes::GetDownNodes() const {
-    return health_store_->GetDownNodes();
+std::vector<Url> AlternatorLiveNodes::down_nodes() const {
+    return health_store_->down_nodes();
 }
 
-void AlternatorLiveNodes::UpdateLiveNodes() {
-    if (config_.without_discovery) { return; }
+void AlternatorLiveNodes::update_live_nodes() {
+    if (config_->discovery.disabled) { return; }
     std::lock_guard<std::mutex> refresh_lock(refresh_mutex_);
 
     DiscoveryResults results;
-    auto new_nodes = FetchLiveNodes(results);
+    auto new_nodes = fetch_live_nodes(results);
     if (new_nodes.empty()) {
-        ProbeDownNodes();
+        probe_down_nodes();
         return;
     }
 
@@ -345,21 +349,21 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
             [](const auto& scope) { return dynamic_cast<const detail::RackScope*>(scope.get()) != nullptr; })) {
         for (std::size_t i = 0; i + 1 < results.ordinary_scopes.size(); ++i) {
             if (!affinity_scopes_[i].fallback_resolved) {
-                ResolveAffinityFallback(i, results.ordinary_scopes[i + 1]);
+                resolve_affinity_fallback(i, results.ordinary_scopes[i + 1]);
             }
         }
     }
 
-    new_nodes = SortAndDedupeNodes(std::move(new_nodes));
+    new_nodes = sort_and_dedupe_nodes(std::move(new_nodes));
     auto new_known_affinity_nodes = new_nodes;
     if (affinity_has_rack_) {
         if (has_affinity_snapshot_) {
-            new_known_affinity_nodes = GetKnownAffinityNodes();
+            new_known_affinity_nodes = known_affinity_nodes();
         }
         for (std::size_t i = 0; i < affinity_scopes_.size(); ++i) {
             const auto scope = affinity_scopes_[i].original;
             try {
-                auto affinity_nodes = GetAffinityNodesForScope(i, results);
+                auto affinity_nodes = affinity_nodes_for_scope(i, results);
                 if (!affinity_nodes.empty()) {
                     new_known_affinity_nodes = std::move(affinity_nodes);
                     has_affinity_snapshot_ = true;
@@ -371,7 +375,7 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
             }
             if (!affinity_scopes_[i].fallback_resolved) {
                 try {
-                    ResolveAffinityFallback(i, scope->Fallback());
+                    resolve_affinity_fallback(i, scope->Fallback());
                 } catch (...) {
                     // Leave the unresolved occurrence available for the next refresh.
                     break;
@@ -379,7 +383,7 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
             }
         }
     }
-    new_known_affinity_nodes = SortAndDedupeNodes(std::move(new_known_affinity_nodes));
+    new_known_affinity_nodes = sort_and_dedupe_nodes(std::move(new_known_affinity_nodes));
 
     std::vector<Url> old_nodes;
     std::vector<Url> old_known_affinity_nodes;
@@ -399,7 +403,7 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
         }
     }
     for (const auto& node : new_all_nodes) {
-        health_store_->AddNode(node);
+        health_store_->add_node(node);
     }
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -408,28 +412,28 @@ void AlternatorLiveNodes::UpdateLiveNodes() {
     }
     for (const auto& node : old_all_nodes) {
         if (std::find(new_all_nodes.begin(), new_all_nodes.end(), node) == new_all_nodes.end()) {
-            health_store_->RemoveNode(node);
+            health_store_->remove_node(node);
         }
     }
     for (const auto& node : removed_known_affinity_nodes) {
-        RemoveQuarantineHashAssignmentsForNode(node);
+        remove_quarantine_hash_assignments_for_node(node);
     }
 
-    ProbeDownNodes();
+    probe_down_nodes();
 }
 
-void AlternatorLiveNodes::Start() {
-    if (config_.without_discovery) { return; }
+void AlternatorLiveNodes::start() {
+    if (config_->discovery.disabled) { return; }
     std::lock_guard<std::mutex> lock(background_mutex_);
     if (background_started_) {
         return;
     }
     stopping_ = false;
     background_started_ = true;
-    background_thread_ = std::thread(&AlternatorLiveNodes::BackgroundLoop, this);
+    background_thread_ = std::thread(&AlternatorLiveNodes::background_loop, this);
 }
 
-void AlternatorLiveNodes::Stop() {
+void AlternatorLiveNodes::stop() {
     {
         std::lock_guard<std::mutex> lock(background_mutex_);
         if (!background_started_) {
@@ -446,23 +450,23 @@ void AlternatorLiveNodes::Stop() {
     stopping_ = false;
 }
 
-void AlternatorLiveNodes::ReportNodeResult(const Url& node, NodeHealthObservation observation) {
-    MarkActivity();
-    health_store_->ReportNodeResult(node, observation);
-    auto status = health_store_->GetNodeStatus(node);
+void AlternatorLiveNodes::report_node_result(const Url& node, NodeHealthObservation observation) {
+    mark_activity();
+    health_store_->report_node_result(node, observation);
+    auto status = health_store_->node_status(node);
     if (!status || status->state != NodeHealthState::Quarantined) {
-        RemoveQuarantineHashAssignmentsForNode(node);
+        remove_quarantine_hash_assignments_for_node(node);
     }
 }
 
-std::vector<Url> AlternatorLiveNodes::ProbeDownNodes() {
-    return ProbeDownCandidates(health_store_->GetDownNodes());
+std::vector<Url> AlternatorLiveNodes::probe_down_nodes() {
+    return probe_down_candidates(health_store_->down_nodes());
 }
 
-std::vector<Url> AlternatorLiveNodes::ProbeDownCandidates(const std::vector<Url>& candidates) {
-    return health_store_->ProbeDownCandidates([this](const Url& node, const NodeHealthStatus&) {
+std::vector<Url> AlternatorLiveNodes::probe_down_candidates(const std::vector<Url>& candidates) {
+    return health_store_->probe_down_candidates([this](const Url& node, const NodeHealthStatus&) {
         try {
-            const auto resp = http_client_->Get(node.WithPathAndQuery("/localnodes"));
+            const auto resp = http_client_->get(node.with_path_and_query("/localnodes"));
             return resp.status_code >= 500 ? NodeHealthObservation::ServerError : NodeHealthObservation::Success;
         } catch (...) {
             return NodeHealthObservation::ConnectionFailure;
@@ -470,18 +474,18 @@ std::vector<Url> AlternatorLiveNodes::ProbeDownCandidates(const std::vector<Url>
     }, candidates);
 }
 
-void AlternatorLiveNodes::CheckIfRackAndDatacenterSetCorrectly() {
-    auto scope = config_.routing_scope;
+void AlternatorLiveNodes::check_if_rack_and_datacenter_set_correctly() {
+    auto scope = config_->routing_scope;
     std::vector<std::string> misses;
     while (scope) {
         if (scope->IsCluster()) {
             return;
         }
-        auto nodes = GetNodesForScope(*scope);
+        auto nodes = nodes_for_scope(*scope);
         if (!nodes.empty()) {
             return;
         }
-        misses.push_back(scope->ToString());
+        misses.push_back(scope->to_string());
         scope = scope->Fallback();
     }
 
@@ -494,34 +498,46 @@ void AlternatorLiveNodes::CheckIfRackAndDatacenterSetCorrectly() {
     }
 }
 
-bool AlternatorLiveNodes::CheckIfRackDatacenterFeatureIsSupported() {
-    const auto node = NextKnownNode();
-    if (node.Empty()) {
+bool AlternatorLiveNodes::check_if_rack_datacenter_feature_is_supported() {
+    const auto node = next_known_node();
+    if (node.empty()) {
         throw std::runtime_error("no known nodes are available");
     }
 
-    const auto base_uri = node.WithPathAndQuery("/localnodes");
-    const auto fake_rack_uri = node.WithPathAndQuery("/localnodes", "rack=fakeRack");
+    const auto base_uri = node.with_path_and_query("/localnodes");
+    const auto fake_rack_uri = node.with_path_and_query("/localnodes", "rack=fakeRack");
 
-    auto hosts_with_fake_rack = GetNodesFromEndpoint(fake_rack_uri);
-    auto hosts_without_rack = GetNodesFromEndpoint(base_uri);
+    auto hosts_with_fake_rack = nodes_from_endpoint(fake_rack_uri);
+    auto hosts_without_rack = nodes_from_endpoint(base_uri);
     if (hosts_without_rack.empty()) {
         throw std::runtime_error("host returned empty /localnodes list");
     }
     return hosts_with_fake_rack.size() != hosts_without_rack.size();
 }
 
-const detail::Config& AlternatorLiveNodes::GetConfig() const {
-    return config_;
+AlternatorLiveNodes detail::LiveNodesAccess::New(std::vector<std::string> initial_nodes, Config config,
+                                                  std::shared_ptr<HttpClient> http_client) {
+    return AlternatorLiveNodes(std::move(initial_nodes), std::move(config), std::move(http_client));
 }
 
-std::vector<Url> AlternatorLiveNodes::FetchLiveNodes(DiscoveryResults& results) {
-    auto scope = config_.routing_scope;
+std::shared_ptr<AlternatorLiveNodes> detail::LiveNodesAccess::NewShared(std::vector<std::string> initial_nodes,
+                                                                         Config config,
+                                                                         std::shared_ptr<HttpClient> http_client) {
+    return std::shared_ptr<AlternatorLiveNodes>(
+        new AlternatorLiveNodes(std::move(initial_nodes), std::move(config), std::move(http_client)));
+}
+
+const detail::Config& detail::LiveNodesAccess::GetConfig(const AlternatorLiveNodes& nodes) {
+    return *nodes.config_;
+}
+
+std::vector<Url> AlternatorLiveNodes::fetch_live_nodes(DiscoveryResults& results) {
+    auto scope = config_->routing_scope;
     std::size_t occurrence = 0;
     bool associated = !affinity_scopes_.empty();
     const bool capture_unknown_path = associated && !affinity_has_rack_;
     while (scope) {
-        auto nodes = GetNodesForScope(*scope, affinity_scopes_.empty() ? nullptr : &results);
+        auto nodes = nodes_for_scope(*scope, affinity_scopes_.empty() ? nullptr : &results);
         if (capture_unknown_path) {
             results.ordinary_scopes.push_back(scope);
         }
@@ -534,7 +550,7 @@ std::vector<Url> AlternatorLiveNodes::FetchLiveNodes(DiscoveryResults& results) 
         auto fallback = scope->Fallback();
         if (associated && !capture_unknown_path) {
             if (!affinity_scopes_[occurrence].fallback_resolved) {
-                ResolveAffinityFallback(occurrence, fallback);
+                resolve_affinity_fallback(occurrence, fallback);
             } else {
                 const auto captured = occurrence + 1 < affinity_scopes_.size()
                     ? affinity_scopes_[occurrence + 1].original : nullptr;
@@ -548,7 +564,7 @@ std::vector<Url> AlternatorLiveNodes::FetchLiveNodes(DiscoveryResults& results) 
     return {};
 }
 
-std::vector<Url> AlternatorLiveNodes::GetAffinityNodesForScope(std::size_t index, DiscoveryResults& results) {
+std::vector<Url> AlternatorLiveNodes::affinity_nodes_for_scope(std::size_t index, DiscoveryResults& results) {
     const auto& occurrence = affinity_scopes_[index];
     const auto& scope = occurrence.affinity;
     if (occurrence.operation) {
@@ -563,15 +579,15 @@ std::vector<Url> AlternatorLiveNodes::GetAffinityNodesForScope(std::size_t index
     if (occurrence.original == scope && index < results.ordinary_nodes.size()) {
         return results.ordinary_nodes[index];
     }
-    return GetNodesForScope(*scope, &results, true);
+    return nodes_for_scope(*scope, &results, true);
 }
 
-std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScope& scope,
+std::vector<Url> AlternatorLiveNodes::nodes_for_scope(const detail::RoutingScope& scope,
                                                    DiscoveryResults* results,
                                                    bool reuse_endpoints) {
     const bool cluster_scope = scope.IsCluster();
     const bool cluster_seeds = scope.IsCluster();
-    QueryPlan plan(GetDiscoveryNodesForScope(cluster_seeds));
+    QueryPlan plan(discovery_nodes_for_scope(cluster_seeds));
     std::vector<Url> discovered;
     std::exception_ptr last_error;
     std::optional<std::string> query;
@@ -582,8 +598,8 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScop
         }
     };
 
-    for (Url node = plan.Next(); !node.Empty(); node = plan.Next()) {
-        auto endpoint = node.WithPathAndQuery("/localnodes", scope.LocalNodesQuery());
+    for (Url node = plan.next(); !node.empty(); node = plan.next()) {
+        auto endpoint = node.with_path_and_query("/localnodes", scope.LocalNodesQuery());
         if (query) {
             uniform_query = uniform_query && *query == endpoint.query;
         } else {
@@ -592,10 +608,10 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScop
         bool reused = false;
         try {
             auto nodes = results != nullptr
-                ? ReadDiscoveryEndpoint(endpoint, *results, cluster_scope, reuse_endpoints, reused)
-                : GetNodesFromEndpoint(endpoint);
+                ? read_discovery_endpoint(endpoint, *results, cluster_scope, reuse_endpoints, reused)
+                : nodes_from_endpoint(endpoint);
             if (cluster_scope && !reused) {
-                health_store_->ReportDiscoverySuccess(node);
+                health_store_->report_discovery_success(node);
             }
             if (nodes.empty()) {
                 continue;
@@ -608,9 +624,9 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScop
         } catch (const HttpStatusError& error) {
             if (!reused) {
                 if (cluster_scope && error.status_code < 500) {
-                    health_store_->ReportDiscoverySuccess(node);
+                    health_store_->report_discovery_success(node);
                 } else {
-                    ReportNodeResult(
+                    report_node_result(
                         node,
                         error.status_code >= 500 ? NodeHealthObservation::ServerError : NodeHealthObservation::Success);
                 }
@@ -619,22 +635,22 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScop
         } catch (const InvalidHttpResponseError&) {
             if (!reused) {
                 if (cluster_scope) {
-                    health_store_->ReportDiscoverySuccess(node);
+                    health_store_->report_discovery_success(node);
                 } else {
-                    ReportNodeResult(node, NodeHealthObservation::Success);
+                    report_node_result(node, NodeHealthObservation::Success);
                 }
             }
             last_error = std::current_exception();
         } catch (...) {
             if (!reused) {
-                ReportNodeResult(node, NodeHealthObservation::ConnectionFailure);
+                report_node_result(node, NodeHealthObservation::ConnectionFailure);
             }
             last_error = std::current_exception();
         }
     }
 
     if (!discovered.empty()) {
-        discovered = SortAndDedupeNodes(std::move(discovered));
+        discovered = sort_and_dedupe_nodes(std::move(discovered));
         remember(discovered);
         return discovered;
     }
@@ -646,7 +662,7 @@ std::vector<Url> AlternatorLiveNodes::GetNodesForScope(const detail::RoutingScop
     return {};
 }
 
-std::vector<Url> AlternatorLiveNodes::ReadDiscoveryEndpoint(const Url& endpoint, DiscoveryResults& results,
+std::vector<Url> AlternatorLiveNodes::read_discovery_endpoint(const Url& endpoint, DiscoveryResults& results,
                                                           bool cluster_scope, bool reuse, bool& reused) {
     const auto key = std::make_pair(endpoint, cluster_scope);
     const auto existing = results.endpoints.find(key);
@@ -658,7 +674,7 @@ std::vector<Url> AlternatorLiveNodes::ReadDiscoveryEndpoint(const Url& endpoint,
         return existing->second.nodes;
     }
     try {
-        auto nodes = GetNodesFromEndpoint(endpoint);
+        auto nodes = nodes_from_endpoint(endpoint);
         results.endpoints.try_emplace(key, DiscoveryOutcome{nodes, {}});
         return nodes;
     } catch (...) {
@@ -667,28 +683,28 @@ std::vector<Url> AlternatorLiveNodes::ReadDiscoveryEndpoint(const Url& endpoint,
     }
 }
 
-std::vector<Url> AlternatorLiveNodes::GetDiscoveryNodesForScope(bool cluster_scope) const {
+std::vector<Url> AlternatorLiveNodes::discovery_nodes_for_scope(bool cluster_scope) const {
     if (cluster_scope) {
         auto candidates = initial_nodes_;
-        AppendUniqueNodes(candidates, GetNodes());
-        return SortAndDedupeNodes(std::move(candidates));
+        AppendUniqueNodes(candidates, live_nodes());
+        return sort_and_dedupe_nodes(std::move(candidates));
     }
-    return GetQueryPlanNodes();
+    return query_plan_nodes();
 }
 
-std::vector<Url> AlternatorLiveNodes::GetNodesFromEndpoint(const Url& endpoint) const {
-    const auto resp = http_client_->Get(endpoint);
+std::vector<Url> AlternatorLiveNodes::nodes_from_endpoint(const Url& endpoint) const {
+    const auto resp = http_client_->get(endpoint);
     if (resp.status_code != 200) {
         throw HttpStatusError(endpoint, resp.status_code);
     }
     try {
-        return ToUrls(ParseJsonStringArray(resp.body), config_);
+        return ToUrls(ParseJsonStringArray(resp.body), *config_);
     } catch (const std::exception& error) {
         throw InvalidHttpResponseError(error.what());
     }
 }
 
-std::vector<Url> AlternatorLiveNodes::GetKnownAffinityNodes() const {
+std::vector<Url> AlternatorLiveNodes::known_affinity_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     if (known_affinity_nodes_.empty()) {
         return initial_nodes_;
@@ -696,20 +712,20 @@ std::vector<Url> AlternatorLiveNodes::GetKnownAffinityNodes() const {
     return known_affinity_nodes_;
 }
 
-std::vector<Url> AlternatorLiveNodes::GetQuarantinedKeyRouteAffinityNodes() const {
+std::vector<Url> AlternatorLiveNodes::quarantined_key_route_affinity_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return KeepNodesPresentIn(health_store_->GetQuarantinedNodes(),
+    return KeepNodesPresentIn(health_store_->quarantined_nodes(),
         known_affinity_nodes_.empty() ? initial_nodes_ : known_affinity_nodes_);
 }
 
-std::vector<Url> AlternatorLiveNodes::GetQuarantinedOrdinaryNodes() const {
+std::vector<Url> AlternatorLiveNodes::quarantined_ordinary_nodes() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return KeepNodesPresentIn(health_store_->GetQuarantinedNodes(),
+    return KeepNodesPresentIn(health_store_->quarantined_nodes(),
         live_nodes_.empty() ? initial_nodes_ : live_nodes_);
 }
 
-Url AlternatorLiveNodes::NextKnownNode() {
-    auto nodes = GetNodes();
+Url AlternatorLiveNodes::next_known_node() {
+    auto nodes = live_nodes();
     if (nodes.empty()) {
         return {};
     }
@@ -717,7 +733,7 @@ Url AlternatorLiveNodes::NextKnownNode() {
     return nodes[idx];
 }
 
-bool AlternatorLiveNodes::ShouldTryQuarantinedNode(bool active_nodes_empty,
+bool AlternatorLiveNodes::should_try_quarantined_node(bool active_nodes_empty,
                                                    const std::vector<Url>& quarantined_nodes) const {
     if (quarantined_nodes.empty()) {
         return false;
@@ -726,15 +742,12 @@ bool AlternatorLiveNodes::ShouldTryQuarantinedNode(bool active_nodes_empty,
         return true;
     }
 
-    auto interval = config_.node_health.quarantine_traffic_interval;
-    if (interval == 0) {
-        interval = 1;
-    }
+    const auto interval = config_->node_health.quarantine_traffic_interval;
     const auto attempt = quarantine_plan_index_.fetch_add(1, std::memory_order_relaxed) + 1;
     return attempt % interval == 0;
 }
 
-Url AlternatorLiveNodes::NextQuarantinedNode(const std::vector<Url>& quarantined_nodes) const {
+Url AlternatorLiveNodes::next_quarantined_node(const std::vector<Url>& quarantined_nodes) const {
     if (quarantined_nodes.empty()) {
         return {};
     }
@@ -742,8 +755,8 @@ Url AlternatorLiveNodes::NextQuarantinedNode(const std::vector<Url>& quarantined
     return quarantined_nodes[idx];
 }
 
-Url AlternatorLiveNodes::StickyQuarantinedNodeForHash(std::int64_t hash, const std::vector<Url>& active_nodes) const {
-    auto quarantined_nodes = GetQuarantinedKeyRouteAffinityNodes();
+Url AlternatorLiveNodes::sticky_quarantined_node_for_hash(std::int64_t hash, const std::vector<Url>& active_nodes) const {
+    auto quarantined_nodes = quarantined_key_route_affinity_nodes();
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -760,11 +773,11 @@ Url AlternatorLiveNodes::StickyQuarantinedNodeForHash(std::int64_t hash, const s
         }
     }
 
-    if (!ShouldTryQuarantinedNode(active_nodes.empty(), quarantined_nodes)) {
+    if (!should_try_quarantined_node(active_nodes.empty(), quarantined_nodes)) {
         return {};
     }
 
-    quarantined_nodes = GetQuarantinedKeyRouteAffinityNodes();
+    quarantined_nodes = quarantined_key_route_affinity_nodes();
     if (quarantined_nodes.empty()) {
         return {};
     }
@@ -781,7 +794,7 @@ Url AlternatorLiveNodes::StickyQuarantinedNodeForHash(std::int64_t hash, const s
     return node;
 }
 
-void AlternatorLiveNodes::RemoveQuarantineHashAssignmentsForNode(const Url& node) {
+void AlternatorLiveNodes::remove_quarantine_hash_assignments_for_node(const Url& node) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = quarantine_by_hash_.begin(); it != quarantine_by_hash_.end();) {
         if (it->second == node) {
@@ -792,14 +805,14 @@ void AlternatorLiveNodes::RemoveQuarantineHashAssignmentsForNode(const Url& node
     }
 }
 
-void AlternatorLiveNodes::MarkActivity() {
+void AlternatorLiveNodes::mark_activity() {
     const auto now = std::chrono::steady_clock::now();
     bool notify = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         last_activity_ = now;
-        if (config_.nodes_list_update_period > std::chrono::milliseconds::zero()) {
-            const auto active_due = now + config_.nodes_list_update_period;
+        if (config_->discovery.active_interval > std::chrono::milliseconds::zero()) {
+            const auto active_due = now + config_->discovery.active_interval;
             if (next_update_ > active_due) {
                 next_update_ = active_due;
                 notify = true;
@@ -813,26 +826,26 @@ void AlternatorLiveNodes::MarkActivity() {
     }
 }
 
-std::chrono::milliseconds AlternatorLiveNodes::RefreshIntervalForNow(
+std::chrono::milliseconds AlternatorLiveNodes::refresh_interval_for_now(
     std::chrono::steady_clock::time_point now) const {
     const bool has_activity = last_activity_ != std::chrono::steady_clock::time_point::min();
-    const bool active_enabled = config_.nodes_list_update_period > std::chrono::milliseconds::zero();
-    const bool idle_enabled = config_.idle_nodes_list_update_period > std::chrono::milliseconds::zero();
+    const bool active_enabled = config_->discovery.active_interval > std::chrono::milliseconds::zero();
+    const bool idle_enabled = config_->discovery.idle_interval > std::chrono::milliseconds::zero();
     const bool recently_active =
         has_activity &&
-        (!idle_enabled || now - last_activity_ < config_.idle_nodes_list_update_period);
+        (!idle_enabled || now - last_activity_ < config_->discovery.idle_interval);
 
     if (recently_active && active_enabled) {
-        return config_.nodes_list_update_period;
+        return config_->discovery.active_interval;
     }
     if (idle_enabled) {
-        return config_.idle_nodes_list_update_period;
+        return config_->discovery.idle_interval;
     }
     return std::chrono::milliseconds::zero();
 }
 
-void AlternatorLiveNodes::ScheduleNextRefresh(std::chrono::steady_clock::time_point now) {
-    const auto interval = RefreshIntervalForNow(now);
+void AlternatorLiveNodes::schedule_next_refresh(std::chrono::steady_clock::time_point now) {
+    const auto interval = refresh_interval_for_now(now);
     if (interval <= std::chrono::milliseconds::zero()) {
         next_update_ = std::chrono::steady_clock::time_point::max();
         return;
@@ -840,9 +853,11 @@ void AlternatorLiveNodes::ScheduleNextRefresh(std::chrono::steady_clock::time_po
     next_update_ = now + interval;
 }
 
-void AlternatorLiveNodes::BackgroundLoop() {
+void AlternatorLiveNodes::background_loop() {
     std::unique_lock<std::mutex> lock(background_mutex_);
-    const auto probe_period = config_.node_health.down_node_probe_period;
+    // Unset turns background probing off.
+    const auto probe_period =
+        config_->node_health.down_node_probe_period.value_or(std::chrono::milliseconds::zero());
     auto next_down_probe = std::chrono::steady_clock::now() + probe_period;
 
     while (!stopping_) {
@@ -878,7 +893,7 @@ void AlternatorLiveNodes::BackgroundLoop() {
             std::lock_guard<std::mutex> state_lock(mutex_);
             should_update = next_update_ != std::chrono::steady_clock::time_point::max() && now >= next_update_;
             if (should_update) {
-                ScheduleNextRefresh(now);
+                schedule_next_refresh(now);
             }
         }
         const bool should_probe_down = probe_enabled && now >= next_down_probe;
@@ -889,10 +904,10 @@ void AlternatorLiveNodes::BackgroundLoop() {
         lock.unlock();
         try {
             if (should_update) {
-                UpdateLiveNodes();
+                update_live_nodes();
             }
             if (should_probe_down) {
-                ProbeDownNodes();
+                probe_down_nodes();
             }
         } catch (...) {
             // Background refresh is best-effort.

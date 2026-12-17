@@ -27,7 +27,7 @@ public:
     virtual ~RoutingScope() = default;
 
     [[nodiscard]] virtual std::string Name() const = 0;
-    [[nodiscard]] virtual std::string ToString() const = 0;
+    [[nodiscard]] virtual std::string to_string() const = 0;
     [[nodiscard]] virtual std::string LocalNodesQuery() const = 0;
     [[nodiscard]] virtual std::shared_ptr<const RoutingScope> Fallback() const = 0;
     [[nodiscard]] virtual bool IsCluster() const { return false; }
@@ -39,7 +39,7 @@ class ClusterScope final : public RoutingScope {
 public:
     explicit ClusterScope(RoutingScopePtr fallback = nullptr) : fallback_(std::move(fallback)) {}
     [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
+    [[nodiscard]] std::string to_string() const override;
     [[nodiscard]] std::string LocalNodesQuery() const override;
     [[nodiscard]] RoutingScopePtr Fallback() const override;
     [[nodiscard]] bool IsCluster() const override;
@@ -52,9 +52,10 @@ public:
     DatacenterScope(std::string datacenter, RoutingScopePtr fallback);
 
     [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
+    [[nodiscard]] std::string to_string() const override;
     [[nodiscard]] std::string LocalNodesQuery() const override;
     [[nodiscard]] RoutingScopePtr Fallback() const override;
+    [[nodiscard]] const std::string& Datacenter() const;
 
 private:
     std::string datacenter_;
@@ -66,10 +67,11 @@ public:
     RackScope(std::string datacenter, std::string rack, RoutingScopePtr fallback);
 
     [[nodiscard]] std::string Name() const override;
-    [[nodiscard]] std::string ToString() const override;
+    [[nodiscard]] std::string to_string() const override;
     [[nodiscard]] std::string LocalNodesQuery() const override;
     [[nodiscard]] RoutingScopePtr Fallback() const override;
     [[nodiscard]] const std::string& Datacenter() const;
+    [[nodiscard]] const std::string& Rack() const;
 
 private:
     std::string datacenter_;

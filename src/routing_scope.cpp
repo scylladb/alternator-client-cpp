@@ -15,8 +15,13 @@
  */
 
 #include <scylladb/alternator/routing_scope.h>
+#include <scylladb/alternator/detail/config.h>
+
+#include <ostream>
+#include <scylladb/alternator/detail/routing_scope.h>
 
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 namespace scylladb::alternator::detail {
@@ -25,7 +30,7 @@ std::string ClusterScope::Name() const {
     return "Cluster";
 }
 
-std::string ClusterScope::ToString() const {
+std::string ClusterScope::to_string() const {
     return "Cluster()";
 }
 
@@ -48,7 +53,7 @@ std::string DatacenterScope::Name() const {
     return "Datacenter";
 }
 
-std::string DatacenterScope::ToString() const {
+std::string DatacenterScope::to_string() const {
     return "Datacenter(dc=" + datacenter_ + ")";
 }
 
@@ -60,6 +65,10 @@ RoutingScopePtr DatacenterScope::Fallback() const {
     return fallback_;
 }
 
+const std::string& DatacenterScope::Datacenter() const {
+    return datacenter_;
+}
+
 RackScope::RackScope(std::string datacenter, std::string rack, RoutingScopePtr fallback)
     : datacenter_(std::move(datacenter)), rack_(std::move(rack)), fallback_(std::move(fallback)) {}
 
@@ -67,7 +76,7 @@ std::string RackScope::Name() const {
     return "Rack";
 }
 
-std::string RackScope::ToString() const {
+std::string RackScope::to_string() const {
     return "Rack(dc=" + datacenter_ + ", rack=" + rack_ + ")";
 }
 
@@ -81,6 +90,10 @@ RoutingScopePtr RackScope::Fallback() const {
 
 const std::string& RackScope::Datacenter() const {
     return datacenter_;
+}
+
+const std::string& RackScope::Rack() const {
+    return rack_;
 }
 
 RoutingScopePtr NewClusterScope() {
@@ -106,19 +119,37 @@ RoutingScope RoutingScope::from_cluster() {
 }
 
 RoutingScope RoutingScope::from_datacenter(std::string dc) {
+    if (dc.empty()) {
+        throw ConfigError(ConfigError::Code::Missing, "routing_scope",
+                          "RoutingScope::from_datacenter requires a datacenter name");
+    }
     return RoutingScope(std::move(dc), {});
 }
 
 RoutingScope RoutingScope::from_rack(std::string dc, std::string rack) {
-    if (dc.empty()) {
-        return from_cluster();
+    if (dc.empty() || rack.empty()) {
+        throw ConfigError(ConfigError::Code::Missing, "routing_scope",
+                          "RoutingScope::from_rack requires a datacenter and a rack name");
     }
     return RoutingScope(std::move(dc), std::move(rack));
 }
 
 RoutingScope RoutingScope::with_fallback(const RoutingScope& fallback) const {
+    if (scopes_.back().first.empty()) {
+        throw ConfigError(ConfigError::Code::Conflict, "routing_scope",
+                          "the cluster scope covers every node and takes no fallback");
+    }
     auto result = *this;
     result.scopes_.insert(result.scopes_.end(), fallback.scopes_.begin(), fallback.scopes_.end());
+    return result;
+}
+
+std::optional<RoutingScope> RoutingScope::fallback() const {
+    if (scopes_.size() < 2) {
+        return std::nullopt;
+    }
+    RoutingScope result;
+    result.scopes_.assign(scopes_.begin() + 1, scopes_.end());
     return result;
 }
 
@@ -135,6 +166,31 @@ detail::RoutingScopePtr RoutingScope::internal() const {
         }
     }
     return result;
+}
+
+RoutingScope RoutingScope::from_internal(const detail::RoutingScopePtr& scope) {
+    RoutingScope result;
+    for (auto current = scope; current; current = current->Fallback()) {
+        if (current->IsCluster()) {
+            result.scopes_.emplace_back();
+        } else if (const auto* dc = dynamic_cast<const detail::DatacenterScope*>(current.get())) {
+            result.scopes_.emplace_back(dc->Datacenter(), std::string());
+        } else if (const auto* rack = dynamic_cast<const detail::RackScope*>(current.get())) {
+            result.scopes_.emplace_back(rack->Datacenter(), rack->Rack());
+        } else {
+            throw std::logic_error("routing scope " + current->to_string() + " has no public representation");
+        }
+    }
+    return result;
+}
+
+std::ostream& operator<<(std::ostream& out, const RoutingScope& scope) {
+    const char* separator = "";
+    for (auto current = detail::ConfigAccess::routing_scope(scope); current; current = current->Fallback()) {
+        out << separator << current->to_string();
+        separator = " -> ";
+    }
+    return out;
 }
 
 } // namespace scylladb::alternator

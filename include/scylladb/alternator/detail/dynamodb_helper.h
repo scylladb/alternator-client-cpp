@@ -35,6 +35,8 @@
 #include <aws/dynamodb/model/PutItemRequest.h>
 #include <aws/dynamodb/model/UpdateItemRequest.h>
 
+#include <scylladb/alternator/detail/config.h>
+#include <scylladb/alternator/detail/live_nodes.h>
 #include <scylladb/alternator/live_nodes.h>
 #include <scylladb/alternator/key_route_affinity.h>
 
@@ -84,9 +86,9 @@ void AttachNodeErrorReporter(RequestT& request, std::shared_ptr<AlternatorLiveNo
                 std::lock_guard<std::mutex> lock(*last_node_mutex);
                 node = *last_node;
             }
-            if (!node.Empty()) {
+            if (!node.empty()) {
                 // The retry handler runs after a failed attempt. Treat it as an HTTP error observation.
-                nodes->ReportNodeResult(node, NodeHealthObservation::ServerError);
+                nodes->report_node_result(node, NodeHealthObservation::ServerError);
             }
             if (previous_retry_handler) {
                 previous_retry_handler(retry_request);
@@ -113,11 +115,24 @@ private:
     Aws::DynamoDB::Endpoint::DynamoDBEndpointProvider default_provider_;
 };
 
+// State one AlternatorClient::from_conf() call creates for its client, kept
+// apart from the shared configuration.
+struct ClientTransport {
+    // Endpoint host that routes the SDK's HTTP client factory to this client;
+    // empty to use the configured scheme and port.
+    std::string id;
+    // From the configuration's retry_policy; null uses the AWS SDK's default.
+    std::shared_ptr<Aws::Client::RetryStrategy> retry_strategy;
+    // Keep headers covered by a SigV4 signature through header optimization.
+    bool preserve_signatures = false;
+};
+
 class DynamoDBHelper {
 public:
     DynamoDBHelper(std::vector<std::string> initial_nodes,
                    detail::Config config = {},
-                   std::shared_ptr<HttpClient> discovery_http_client = nullptr);
+                   std::shared_ptr<HttpClient> discovery_http_client = nullptr,
+                   ClientTransport transport = {});
     ~DynamoDBHelper();
 
     DynamoDBHelper(const DynamoDBHelper&) = delete;
@@ -138,12 +153,12 @@ public:
     [[nodiscard]] std::shared_ptr<AlternatorLiveNodes> Nodes() const;
 
     void ApplyToSDKOptions(Aws::SDKOptions& options) const;
-    void Start();
-    void Stop();
-    void UpdateLiveNodes();
-    void ReportNodeResult(const Url& node, NodeHealthObservation observation);
-    void SetPartitionKeyName(const std::string& table_name, std::string partition_key_name);
-    [[nodiscard]] std::string GetPartitionKeyName(const std::string& table_name) const;
+    void start();
+    void stop();
+    void update_live_nodes();
+    void report_node_result(const Url& node, NodeHealthObservation observation);
+    void set_partition_key_name(const std::string& table_name, std::string partition_key_name);
+    [[nodiscard]] std::string partition_key_name(const std::string& table_name) const;
     [[nodiscard]] bool UpdatePartitionKeyName(const std::string& table_name) const;
     [[nodiscard]] bool ShouldUseKeyRouteAffinityForWrite(WriteOperationKind kind,
                                                          const WriteOperationOptions& options) const;
@@ -154,8 +169,8 @@ public:
     void AttachNodeErrorReporter(RequestT& request) const {
         ::scylladb::alternator::detail::AttachNodeErrorReporter(request, nodes_);
     }
-    void CheckIfRackAndDatacenterSetCorrectly();
-    [[nodiscard]] bool CheckIfRackDatacenterFeatureIsSupported();
+    void check_if_rack_and_datacenter_set_correctly();
+    [[nodiscard]] bool check_if_rack_datacenter_feature_is_supported();
 
 private:
     struct PartitionKeyDiscoveryState {
@@ -180,6 +195,7 @@ private:
 
     std::shared_ptr<AlternatorLiveNodes> nodes_;
     detail::Config config_;
+    ClientTransport transport_;
     std::shared_ptr<PartitionKeyMetadata> partition_keys_;
     std::shared_ptr<PartitionKeyDiscoveryState> partition_key_discovery_;
     mutable std::mutex fixed_clients_mutex_;

@@ -50,6 +50,7 @@ find_package(ZLIB QUIET)
 add_library(alternator_client_cpp
     src/attribute_value.cpp
     src/config.cpp
+    src/curl_tls.cpp
     src/go_random.cpp
     src/http_compression.cpp
     src/http_client.cpp
@@ -64,12 +65,13 @@ add_library(alternator_client_cpp
 add_library(ScyllaDB::alternator_client_cpp ALIAS alternator_client_cpp)
 
 target_compile_features(alternator_client_cpp PUBLIC cxx_std_17)
-target_compile_definitions(alternator_client_cpp
-    PUBLIC
-        SCYLLADB_ALTERNATOR_CLIENT_CPP_VERSION="${ALTERNATOR_CLIENT_CPP_VERSION}")
+configure_file(cmake/version.h.in
+    ${CMAKE_CURRENT_BINARY_DIR}/generated/include/scylladb/alternator/version.h
+    @ONLY)
 target_include_directories(alternator_client_cpp
     PUBLIC
         $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_BINARY_DIR}/generated/include>
         $<INSTALL_INTERFACE:include>)
 target_link_libraries(alternator_client_cpp
     PUBLIC
@@ -95,7 +97,13 @@ endif()
 
 if(ALTERNATOR_CLIENT_CPP_ENABLE_AWS)
     find_package(AWSSDK QUIET COMPONENTS dynamodb)
-    if(AWSSDK_FOUND)
+    if(AWSSDK_FOUND AND NOT CURL_FOUND)
+        # The adapter extends the SDK's curl HTTP client to apply client TLS settings.
+        if(ALTERNATOR_CLIENT_CPP_REQUIRE_AWS)
+            message(FATAL_ERROR "The AWS DynamoDB adapter requires the libcurl development package")
+        endif()
+        message(STATUS "libcurl development package not found; AWS DynamoDB adapter target will not be built")
+    elseif(AWSSDK_FOUND)
         add_library(alternator_client_cpp_aws
             src/aws_dynamodb_helper.cpp
             src/alternator_client.cpp)
@@ -217,6 +225,8 @@ else()
 endif()
 
 install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/generated/include/scylladb/alternator/version.h
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/scylladb/alternator)
 
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/scylladb-alternator-client-cpp-config-version.cmake

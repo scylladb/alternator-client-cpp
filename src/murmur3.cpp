@@ -152,11 +152,11 @@ std::int64_t Murmur3H1Bytes(const std::uint8_t* data, std::size_t length) {
 
 } // namespace
 
-std::int64_t Murmur3H1(const std::vector<std::uint8_t>& data) {
+std::int64_t murmur3_h1(const std::vector<std::uint8_t>& data) {
     return Murmur3H1Bytes(data.data(), data.size());
 }
 
-std::int64_t Murmur3H1(std::string_view data) {
+std::int64_t murmur3_h1(std::string_view data) {
     return Murmur3H1Bytes(reinterpret_cast<const std::uint8_t*>(data.data()), data.size());
 }
 

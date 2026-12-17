@@ -44,7 +44,7 @@ std::vector<Url> DedupePreservingOrder(std::vector<Url> nodes) {
     std::vector<Url> out;
     out.reserve(nodes.size());
     for (auto& node : nodes) {
-        if (node.Empty()) {
+        if (node.empty()) {
             continue;
         }
         if (std::find(out.begin(), out.end(), node) == out.end()) {
@@ -59,7 +59,11 @@ std::vector<Url> DedupePreservingOrder(std::vector<Url> nodes) {
 QueryPlan::QueryPlan(std::vector<Url> nodes)
     : QueryPlan(std::move(nodes), SeedFromClock(), false, false, {}) {}
 
-QueryPlan QueryPlan::WithSeed(std::vector<Url> nodes, std::int64_t seed) {
+QueryPlan::~QueryPlan() = default;
+QueryPlan::QueryPlan(QueryPlan&&) noexcept = default;
+QueryPlan& QueryPlan::operator=(QueryPlan&&) noexcept = default;
+
+QueryPlan QueryPlan::with_seed(std::vector<Url> nodes, std::int64_t seed) {
     return QueryPlan(std::move(nodes),
                      static_cast<std::uint64_t>(seed),
                      false,
@@ -67,7 +71,7 @@ QueryPlan QueryPlan::WithSeed(std::vector<Url> nodes, std::int64_t seed) {
                      {});
 }
 
-QueryPlan QueryPlan::WithSortedSeed(std::vector<Url> nodes, std::int64_t seed) {
+QueryPlan QueryPlan::with_sorted_seed(std::vector<Url> nodes, std::int64_t seed) {
     return QueryPlan(std::move(nodes),
                      static_cast<std::uint64_t>(seed),
                      false,
@@ -75,15 +79,15 @@ QueryPlan QueryPlan::WithSortedSeed(std::vector<Url> nodes, std::int64_t seed) {
                      {});
 }
 
-QueryPlan QueryPlan::WithPreferredNode(std::vector<Url> nodes, Url preferred_node) {
+QueryPlan QueryPlan::with_preferred_node(std::vector<Url> nodes, Url preferred_node) {
     std::vector<Url> preferred_nodes;
-    if (!preferred_node.Empty()) {
+    if (!preferred_node.empty()) {
         preferred_nodes.push_back(std::move(preferred_node));
     }
-    return WithPreferredNodes(std::move(nodes), std::move(preferred_nodes));
+    return with_preferred_nodes(std::move(nodes), std::move(preferred_nodes));
 }
 
-QueryPlan QueryPlan::WithPreferredNodes(std::vector<Url> nodes, std::vector<Url> preferred_nodes) {
+QueryPlan QueryPlan::with_preferred_nodes(std::vector<Url> nodes, std::vector<Url> preferred_nodes) {
     return QueryPlan(std::move(nodes),
                      0,
                      true,
@@ -91,7 +95,7 @@ QueryPlan QueryPlan::WithPreferredNodes(std::vector<Url> nodes, std::vector<Url>
                      std::move(preferred_nodes));
 }
 
-QueryPlan QueryPlan::FromOrderedNodes(std::vector<Url> nodes) {
+QueryPlan QueryPlan::from_ordered_nodes(std::vector<Url> nodes) {
     return QueryPlan(DedupePreservingOrder(std::move(nodes)),
                      0,
                      true,
@@ -99,8 +103,8 @@ QueryPlan QueryPlan::FromOrderedNodes(std::vector<Url> nodes) {
                      {});
 }
 
-QueryPlan QueryPlan::FromNodesSource(const NodesSource& source) {
-    return QueryPlan(source.GetQueryPlanNodes());
+QueryPlan QueryPlan::from_nodes_source(const NodesSource& source) {
+    return QueryPlan(source.query_plan_nodes());
 }
 
 QueryPlan::QueryPlan(std::vector<Url> nodes,
@@ -114,13 +118,13 @@ QueryPlan::QueryPlan(std::vector<Url> nodes,
     , sort_nodes_(sort_nodes)
     , preferred_nodes_(std::move(preferred_nodes)) {}
 
-Url QueryPlan::Next() {
-    Prepare();
+Url QueryPlan::next() {
+    prepare();
 
     while (!preferred_nodes_.empty()) {
         auto preferred_node = preferred_nodes_.front();
         preferred_nodes_.erase(preferred_nodes_.begin());
-        if (preferred_node.Empty()) {
+        if (preferred_node.empty()) {
             continue;
         }
         Url out;
@@ -130,12 +134,12 @@ Url QueryPlan::Next() {
     }
 
     if (!nodes_.empty()) {
-        return PickAndRemove(nodes_);
+        return pick_and_remove(nodes_);
     }
     return {};
 }
 
-Url QueryPlan::PickAndRemove(std::vector<Url>& nodes) {
+Url QueryPlan::pick_and_remove(std::vector<Url>& nodes) {
     if (deterministic_order_) {
         Url out = nodes.front();
         nodes.erase(nodes.begin());
@@ -152,7 +156,7 @@ Url QueryPlan::PickAndRemove(std::vector<Url>& nodes) {
     return out;
 }
 
-void QueryPlan::Prepare() {
+void QueryPlan::prepare() {
     if (prepared_) {
         return;
     }
@@ -162,8 +166,8 @@ void QueryPlan::Prepare() {
     }
 }
 
-Url FirstNodeWithSeed(std::vector<Url> nodes, std::int64_t seed) {
-    nodes = SortAndDedupeNodes(std::move(nodes));
+Url first_node_with_seed(std::vector<Url> nodes, std::int64_t seed) {
+    nodes = sort_and_dedupe_nodes(std::move(nodes));
     if (nodes.empty()) {
         return {};
     }
@@ -171,7 +175,7 @@ Url FirstNodeWithSeed(std::vector<Url> nodes, std::int64_t seed) {
     return nodes[static_cast<std::size_t>(rng.Int31n(static_cast<std::int32_t>(nodes.size())))];
 }
 
-std::vector<Url> SortAndDedupeNodes(std::vector<Url> nodes) {
+std::vector<Url> sort_and_dedupe_nodes(std::vector<Url> nodes) {
     std::sort(nodes.begin(), nodes.end());
     nodes.erase(std::unique(nodes.begin(), nodes.end()), nodes.end());
     return nodes;

@@ -26,82 +26,19 @@
 #include <utility>
 
 #include <scylladb/alternator/attribute_value.h>
+#include <scylladb/alternator/key_route_affinity_config.h>
 #include <scylladb/alternator/query_plan.h>
 
 namespace scylladb::alternator {
-
-enum class KeyRouteAffinityType {
-    None,
-    Rmw,
-    AnyWrite,
-};
-
-namespace detail {
-struct KeyRouteAffinityConfig {
-    KeyRouteAffinityType mode = KeyRouteAffinityType::None;
-    std::map<std::string, std::string> partition_key_by_table;
-    std::uint32_t partition_key_discovery_attempts = 3;
-    std::chrono::milliseconds partition_key_discovery_initial_backoff{100};
-};
-
-} // namespace detail
-
-class KeyRouteAffinityConfigBuilder;
-class AlternatorBuilder;
-class AlternatorConfig;
-
-class KeyRouteAffinityConfig {
-public:
-    KeyRouteAffinityConfig(KeyRouteAffinityType type = KeyRouteAffinityType::None) { settings_.mode = type; }
-    static KeyRouteAffinityConfigBuilder builder();
-    [[nodiscard]] KeyRouteAffinityType affinity_type() const { return settings_.mode; }
-    [[nodiscard]] const std::map<std::string, std::string>& pk_info_per_table() const & {
-        return settings_.partition_key_by_table;
-    }
-    [[nodiscard]] std::map<std::string, std::string> pk_info_per_table() && {
-        return std::move(settings_.partition_key_by_table);
-    }
-    [[nodiscard]] std::map<std::string, std::string> pk_info_per_table() const && {
-        return settings_.partition_key_by_table;
-    }
-    [[nodiscard]] bool is_enabled() const { return settings_.mode != KeyRouteAffinityType::None; }
-
-private:
-    friend class KeyRouteAffinityConfigBuilder;
-    friend class AlternatorBuilder;
-    friend class AlternatorConfig;
-    explicit KeyRouteAffinityConfig(detail::KeyRouteAffinityConfig settings) : settings_(std::move(settings)) {}
-    detail::KeyRouteAffinityConfig settings_;
-};
-
-class KeyRouteAffinityConfigBuilder {
-public:
-    KeyRouteAffinityConfigBuilder& with_type(KeyRouteAffinityType type) {
-        config_.settings_.mode = type;
-        return *this;
-    }
-    KeyRouteAffinityConfigBuilder& with_pk_info(std::string table, std::string key) {
-        config_.settings_.partition_key_by_table[std::move(table)] = std::move(key);
-        return *this;
-    }
-    [[nodiscard]] KeyRouteAffinityConfig build() const { return config_; }
-
-private:
-    KeyRouteAffinityConfig config_;
-};
-
-inline KeyRouteAffinityConfigBuilder KeyRouteAffinityConfig::builder() {
-    return KeyRouteAffinityConfigBuilder();
-}
 
 class PartitionKeyMetadata {
 public:
     PartitionKeyMetadata() = default;
     explicit PartitionKeyMetadata(std::map<std::string, std::string> partition_key_by_table);
 
-    void SetPartitionKeyName(const std::string& table_name, std::string partition_key_name);
-    [[nodiscard]] std::string GetPartitionKeyName(const std::string& table_name) const;
-    [[nodiscard]] std::map<std::string, std::string> Snapshot() const;
+    void set_partition_key_name(const std::string& table_name, std::string partition_key_name);
+    [[nodiscard]] std::string partition_key_name(const std::string& table_name) const;
+    [[nodiscard]] std::map<std::string, std::string> snapshot() const;
 
 private:
     mutable std::mutex mutex_;
@@ -109,11 +46,11 @@ private:
 };
 
 struct AttributeValue {
-    static AttributeValue String(std::string value);
-    static AttributeValue Number(std::string value);
-    static AttributeValue Binary(std::vector<std::uint8_t> value);
+    static AttributeValue from_string(std::string value);
+    static AttributeValue from_number(std::string value);
+    static AttributeValue from_binary(std::vector<std::uint8_t> value);
 
-    [[nodiscard]] std::int64_t Hash() const;
+    [[nodiscard]] std::int64_t hash() const;
 
     AttributeValueType type = AttributeValueType::String;
     std::string text;
@@ -157,26 +94,27 @@ struct WriteOperationOptions {
 };
 
 struct BatchWriteOperation {
-    static BatchWriteOperation Put(std::string table_name, AttributeMap item);
-    static BatchWriteOperation Delete(std::string table_name, AttributeMap key);
+    static BatchWriteOperation put_item(std::string table_name, AttributeMap item);
+    static BatchWriteOperation delete_item(std::string table_name, AttributeMap key);
 
     std::string table_name;
     AttributeMap values;
 };
 
-[[nodiscard]] bool DoesWriteNeedReadBeforeWrite(WriteOperationKind kind, const WriteOperationOptions& options);
-[[nodiscard]] bool ShouldUseKeyRouteAffinity(KeyRouteAffinityType mode, WriteOperationKind kind,
+[[nodiscard]] bool does_write_need_read_before_write(WriteOperationKind kind, const WriteOperationOptions& options);
+// An unset mode (affinity disabled) never uses affinity.
+[[nodiscard]] bool should_use_key_route_affinity(std::optional<KeyRouteAffinityType> mode, WriteOperationKind kind,
                                              const WriteOperationOptions& options);
 
-[[nodiscard]] std::int64_t HashPartitionKey(const AttributeMap& values, const std::string& table_name,
+[[nodiscard]] std::int64_t hash_partition_key(const AttributeMap& values, const std::string& table_name,
                                             const PartitionKeyMetadata& metadata);
-[[nodiscard]] QueryPlan QueryPlanForPartitionKey(const NodesSource& nodes, const AttributeMap& values,
+[[nodiscard]] QueryPlan query_plan_for_partition_key(const NodesSource& nodes, const AttributeMap& values,
                                                  const std::string& table_name, const PartitionKeyMetadata& metadata);
 
-[[nodiscard]] std::vector<Url> SelectBatchWritePreferredNodes(const NodesSource& nodes,
+[[nodiscard]] std::vector<Url> select_batch_write_preferred_nodes(const NodesSource& nodes,
                                                               const std::vector<BatchWriteOperation>& operations,
                                                               const PartitionKeyMetadata& metadata);
-[[nodiscard]] QueryPlan QueryPlanForBatchWrite(const NodesSource& nodes,
+[[nodiscard]] QueryPlan query_plan_for_batch_write(const NodesSource& nodes,
                                                const std::vector<BatchWriteOperation>& operations,
                                                const PartitionKeyMetadata& metadata);
 

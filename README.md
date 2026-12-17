@@ -81,7 +81,7 @@ int main() {
     {
         auto config = AlternatorConfig::builder()
             .seed_hosts({"node1.example.com", "node2.example.com"})
-            .scheme("http")
+            .scheme(Scheme::Http)
             .port(8080)
             .build();
         auto client = AlternatorClient::from_conf(config);
@@ -112,49 +112,127 @@ When AWS SDK is available, CMake also builds `alternator_client_cpp_example`.
 
 ## Configuration
 
-`AlternatorBuilder` supports both fluent setters and matching `set_*` methods.
-`build()` validates settings and copies them into a configuration. Changing the
-builder later leaves previously built configurations unchanged.
-`build()` rejects invalid seed hosts, including URL user-info. `from_conf()` rejects empty seed lists. Invalid settings
-throw `std::invalid_argument`.
+`AlternatorBuilder` has one fluent setter per setting, and `AlternatorConfig` has a
+getter with the same name. Related settings are grouped into value types, which
+have no public constructors. A setting that can be turned off has `enabled()`,
+`disabled()` and `is_enabled()`: `DiscoveryConfig`, `NodeHealthConfig`,
+`KeyRouteAffinityConfig`, `TlsSessionCache`, `HeaderOptimization`,
+`RequestCompression` and `ResponseCompression`. On a disabled value the other
+getters return `std::nullopt` (or an empty collection, or `false` for
+`reuse_connections()`), never a value that is not in effect. A value made by
+one of several factories has a `kind()` naming the factory: `TlsTrust`,
+`TlsClientIdentity`, `RetryPolicy`, `HeaderOptimization`, `RequestCompression`
+and `ResponseCompression`. `custom_policy()`, `custom_compressor()` and
+`custom_decoders()` return what was given to `custom(...)`, and nothing for the
+built-in kinds, whose codecs stay internal.
+`TlsConfig::defaults()` holds the TLS defaults, since the scheme turns TLS on
+and off. Types with more than one setting have a `builder()`, and builders are
+obtained from the static `builder()` of the type they build or from
+`to_builder()` on a value, which starts from that value (from the defaults for
+a disabled one). `custom(...)` factories and
+`RetryPolicy::shared(...)` reject a null pointer; use `disabled()` or
+`RetryPolicy::sdk_default()` instead. `build()` validates every setting and returns an immutable
+configuration. Changing the builder later leaves previously built
+configurations unchanged; copies of a builder are independent, and a
+moved-from builder stays usable. Setters return the builder by reference, so
+keep a chain in a variable with `auto b = AlternatorConfig::builder()...;`, which
+copies it; `auto&` would refer to the destroyed temporary. Any configuration
+that `build()` returns is accepted by `from_conf()`.
+
+Streaming a configuration or any of its value types with `operator<<` writes
+every setting on one line for logs. The secret access key, session token and
+PEM text are never written; retry policies and custom compressors, decoders and
+header policies show only their kind. Configurations and their value types
+compare with `==` by value: built-in compression and header allowlists compare
+by their settings, so two configurations written the same way are equal, while
+retry policies and `custom(...)` compressors, decoders and header policies
+compare by identity. `config.to_builder().build() == config` always holds.
+A port or node health setting that was never set keeps following `scheme(...)`
+and `discovery(...)` in the builder from `to_builder()`, while one that was set
+stays as set, even when it equals the value `build()` would pick.
+`configured_port()` and `configured_node_health()` return the value set, or
+`std::nullopt` for one that follows, and equality compares them too.
+`reset_port()` and `reset_node_health()` make the setting follow again.
+
+Credentials and in-memory private keys are ordinary strings shared by copies of
+`Auth` and `TlsClientIdentity`. They are not wiped when released: the AWS SDK
+and libcurl keep copies of their own. `AlternatorConfig::auth()` returns a
+reference rather than a copy.
+
+`build()` and the value-type factories throw `ConfigError`, a
+`std::invalid_argument`. A factory reports the one value it was given; `build()`
+reports every rejected setting at once. Each entry of `issues()` has a `field`
+naming the setting by its builder path, such as `"port"`,
+`"discovery.idle_interval"` or `"tls.trust"`, a `code` saying why
+(`Missing`, `OutOfRange`, `Malformed`, `Duplicate`, `Conflict` or
+`Unsupported`) and a `message`; `field()` and `code()` return the first entry's,
+and `what()` joins the messages. That includes an empty seed list, a seed host listed twice (hostnames compare
+case-insensitively, IPv6 literals by address) and malformed seed hosts. Seed hosts must be hostnames, IPv4
+literals, or IPv6 literals with or without brackets. Values with a scheme, port,
+path, or user-info are rejected, and so are invalid labels (`a..b`, `-node`) and
+out-of-range IPv4 such as `999.1.1.1`.
 
 ```cpp
 using namespace std::chrono_literals;
 
 auto config = AlternatorConfig::builder()
     .seed_hosts({"node1.example.com", "node2.example.com"})
-    .port(8043)
-    .scheme("https")
-    .region("eu-central-1")
-    .active_interval(500ms)
-    .idle_interval(30s)
-    .discovery_timeout(2s)
-    .ca_file("/etc/ssl/alternator-ca.pem")
+    .scheme(Scheme::Https)
+    .discovery(DiscoveryConfig::builder()
+        .active_interval(500ms)
+        .idle_interval(30s)
+        .timeout(2s)
+        .build())
+    .tls(TlsConfig::builder().trust(TlsTrust::ca_file("/etc/ssl/alternator-ca.pem")).build())
     .max_connections(400)
     .build();
 ```
 
 | Setting | Default | Purpose |
 |---|---|---|
-| `seed_hosts(...)` | Empty; required to construct a client | Initial discovery addresses |
-| `scheme(...)` | `http` | Alternator HTTP or HTTPS |
-| `port(...)` | `8080` | Alternator port |
-| `region(...)` | `us-east-1` | SDK signing and diagnostic metadata |
-| `active_interval(...)` | 1 second | Discovery refresh while requests are active |
-| `idle_interval(...)` | 60 seconds | Discovery refresh while idle |
-| `discovery_timeout(...)` | 1 second | Timeout for each discovery HTTP request |
+| `seed_hosts(...)` | Empty; required | Initial discovery addresses; `seed_host(host)` appends one |
+| `scheme(...)` | `Scheme::Http` | Alternator HTTP or HTTPS |
+| `port(...)` | `8080` for HTTP, `8043` for HTTPS | Alternator port; unless set, follows the scheme; `reset_port()` restores that |
+| `region(...)` | Empty | SigV4 credential scope; Alternator ignores it; letters, digits, `-` and `_` |
+| `discovery(...)` | `DiscoveryConfig::enabled()` | Node discovery; see below |
+| `connect_timeout(...)` | 1 second | Connection timeout; must be positive |
+| `request_timeout(...)` | 10 seconds | Whole-request timeout for SDK calls; must be positive when set, `std::nullopt` for none |
 | `routing_scope(...)` | Cluster | Preferred nodes and explicit fallbacks |
-| `credentials_provider(...)` | None | SDK credentials provider for signed access |
-| `optimize_headers(...)` | `true` | Remove unused headers; preserve signed headers |
+| `auth(...)` | `Auth::none()` | Unsigned requests, or `Auth::static_credentials(...)` |
+| `retry_policy(...)` | `RetryPolicy::sdk_default()` | AWS C++ `RetryStrategy` per client, or shared |
+| `header_optimization(...)` | `HeaderOptimization::enabled()` | Remove unused headers; preserve signed headers |
+| `user_agent(...)` | `scylladb-alternator-client-cpp/<version>` | User-Agent; empty removes it; no control characters but tab |
 | `request_compression(...)` | Disabled | Outgoing body compression |
 | `response_compression(...)` | Disabled | Accepted response encodings |
 | `key_route_affinity(...)` | Disabled | Stable coordinators for eligible writes |
+| `node_health(...)` | `NodeHealthConfig::enabled()`, disabled without discovery | Node health thresholds and probe period; `reset_node_health()` follows discovery again |
+| `tls(...)` | `TlsConfig::defaults()` | TLS verification, client certificate, session cache; HTTPS only |
+| `max_connections(...)` | `100` | Persistent SDK connection limit |
+
+`DiscoveryConfig::builder()` sets:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `active_interval(...)` | 1 second | Discovery refresh while requests are active |
+| `idle_interval(...)` | 60 seconds | Discovery refresh while idle; not shorter than `active_interval` |
+| `timeout(...)` | 1 second | Timeout for each discovery HTTP request |
+| `reuse_connections(...)` | `true` | Reuse discovery connections |
+
+`TlsConfig::builder()` sets:
+
+| Setting | Default | Purpose |
+|---|---|---|
+| `trust(...)` | `TlsTrust::system()` | Certificate chain verification (the host name is not checked): `system()`, `ca_file(path)`, `ca_pem(text)` (libcurl 7.77+) or `insecure()` |
+| `client_identity(...)` | `TlsClientIdentity::none()` | Client certificate for mutual TLS: `files(certificate, private_key)` or `pem(certificate, private_key)` (libcurl 7.77+) |
+| `min_version(...)` | `TlsVersion::Tls1_2` | Oldest TLS version accepted; `TlsVersion::Tls1_3` refuses TLS 1.2 |
+| `session_cache(...)` | `TlsSessionCache::enabled()`: 1024, 24 hours | TLS session resumption; `TlsSessionCache::builder().size(...).timeout(...)` changes both; timeout rounded up to whole seconds |
 
 Without libcurl, the discovery timeout bounds socket connection, send and receive
 operations. System DNS resolution is synchronous and can exceed that timeout.
 
 Region does not select nodes. Discovery and routing use the seeds, scheme, port,
-and routing scope. Choose a region useful for SDK logs, traces, and signing.
+and routing scope. Signed requests carry the region in their SigV4 credential
+scope, and Alternator accepts any value there, the default empty one included.
 
 Configurations contain declarative settings. Each `from_conf(config)` creates an
 independent discovery task and node set. Copies of an existing `AlternatorClient`
@@ -165,53 +243,64 @@ client, using the same names as Rust:
 
 ```cpp
 auto builder = client.config().to_builder();
-builder.set_seed_hosts({"new-cluster.example.com"})
-    .set_port(8080)
-    .set_without_discovery(false);
+builder.seed_hosts({"new-cluster.example.com"})
+    .reset_port()
+    .discovery(DiscoveryConfig::enabled());
 auto retargeted = AlternatorClient::from_conf(builder.build());
 ```
 
-`without_discovery()` sends all requests to the first seed host. It starts no
-background discovery or node probes, and ignores additional seeds for routing.
-Use it for a proxy or an external load balancer:
+`DiscoveryConfig::disabled()` sends all requests to the single seed host. It
+starts no background discovery or node probes, and the default node health
+setting is turned off with it. `build()` rejects it when combined with more than
+one seed host, with key-route affinity, or with an enabled `NodeHealthConfig`
+passed to `node_health(...)`. Use it for a proxy or an external load balancer:
 
 ```cpp
 auto config = AlternatorConfig::builder()
     .seed_hosts({"load-balancer.example.com"})
     .port(8080)
-    .without_discovery()
+    .discovery(DiscoveryConfig::disabled())
     .build();
 ```
 
 ## Authentication
 
-A client with no credentials provider sends unsigned requests and does not consult
-the AWS environment, profiles, or instance metadata. `allow_no_auth()` makes this
-choice explicit. A configured provider enables SDK request signing:
+Signed requests always use fixed credentials. There is no credentials provider:
+the client never refreshes or rotates them, and does not read the AWS
+environment, profiles or instance metadata.
+
+`Auth::none()`, the default, sends unsigned requests and does not consult the AWS
+environment, profiles, or instance metadata. `Auth::static_credentials(access_key_id,
+secret_access_key, session_token = "")` signs every request with SigV4 using those
+fixed credentials; it rejects an empty access key ID or secret access key:
 
 ```cpp
-#include <aws/core/auth/AWSCredentialsProvider.h>
-
-auto provider = Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>(
-    "MyApp", "ACCESS_KEY_ID", "SECRET_ACCESS_KEY");
 auto config = AlternatorConfig::builder()
     .seed_hosts({"node1.example.com"})
-    .credentials_provider(provider)
-    .require_auth()
+    .auth(Auth::static_credentials("ACCESS_KEY_ID", "SECRET_ACCESS_KEY"))
     .build();
 ```
 
 Alternator uses the CQL role name as the access key ID and the role's `salted_hash`
-as the secret access key. `require_auth()` and `allow_no_auth()` are mutually
-exclusive. This C++ API requires a client-wide provider with `require_auth()`;
-AWS Rust's per-operation credential overrides are unavailable here. A configured
-provider returning empty or partial credentials throws an exception instead of
-silently sending an unsigned request.
+as the secret access key. To change credentials, for example before a session
+token expires, build a new configuration with the new `Auth` and a new client from
+it, then move traffic to the new client; existing clients keep the credentials
+they were built with, and requests already in flight finish with them:
+
+```cpp
+auto rotated = AlternatorClient::from_conf(
+    client.config().to_builder()
+        .auth(Auth::static_credentials(access_key_id, new_secret, new_session_token))
+        .build());
+```
 
 Signed requests preserve their signed endpoint across SDK retries. Unsigned
-requests can rotate endpoints for each attempt. The C++ transport hook runs after
-signing, so signed request compression is rejected during client construction.
-Response decoding and header optimization remain available with signing.
+requests can rotate endpoints for each attempt. Request compression works with
+signing: Alternator checks the signature against the compressed bytes, so the
+client compresses the body before the SDK signs it. A plain
+`Aws::DynamoDB::DynamoDBClient` built on the client's HTTP factory signs first;
+its requests are compressed and signed again when they were signed with the
+configured `Auth`, and sent uncompressed when signed with other credentials.
 
 ## Routing scope and discovery
 
@@ -228,8 +317,12 @@ auto config = AlternatorConfig::builder()
 ```
 
 Each `with_fallback()` appends to the chain and returns a new value. The original
-scope remains unchanged. An empty datacenter selects cluster scope; an empty rack
-selects datacenter scope. Fallbacks are explicit.
+scope remains unchanged. Fallbacks are explicit. `from_datacenter("")` and
+`from_rack(...)` with an empty name throw `ConfigError`; so does a fallback after
+`from_cluster()`, which already covers every node. `datacenter()`, `rack()` and
+`fallback()` read a scope back: both names are empty for the cluster scope, the
+rack is empty for a datacenter scope, and `fallback()` is unset at the end of the
+chain.
 
 Cluster discovery queries bare `/localnodes` on configured seeds and learned peers
 and merges the returned lists. Some ScyllaDB versions return only the contacted
@@ -241,8 +334,20 @@ Node health tracks active, quarantined, and down nodes. Connection failures mark
 a node down immediately; configurable consecutive server failures can do the same.
 Background probes move responsive down nodes into quarantine, and successful
 application requests eventually promote them. Discovery success alone does not
-promote quarantine. `node_health(...)` accepts `NodeHealthStoreConfig` for these
-thresholds and intervals.
+promote quarantine. `node_health(...)` takes a `NodeHealthConfig` with these
+thresholds and intervals; `NodeHealthConfig::disabled()` turns tracking off:
+
+```cpp
+auto health = NodeHealthConfig::builder()
+    .consecutive_server_error_threshold(5)
+    .quarantine_success_threshold(3)
+    .down_node_probe_period(std::chrono::seconds(10))
+    .quarantine_traffic_interval(10)
+    .build();
+```
+
+`build()` rejects zero thresholds, a zero traffic interval and a non-positive
+probe period; `down_node_probe_period(std::nullopt)` turns background probing off.
 
 ## Operations and key-route affinity
 
@@ -265,10 +370,9 @@ key-route affinity. Other operations route through the normal SDK endpoint
 provider. AWS-only operations remain subject to Alternator server support.
 
 ```cpp
-auto affinity = KeyRouteAffinityConfig::builder()
-    .with_type(KeyRouteAffinityType::Rmw)
-    .with_pk_info("orders", "id")
-    .with_pk_info("users", "user_id")
+auto affinity = KeyRouteAffinityConfig::builder().type(KeyRouteAffinityType::Rmw)
+    .partition_key("orders", "id")
+    .partition_key("users", "user_id")
     .build();
 auto config = AlternatorConfig::builder()
     .seed_hosts({"node1.example.com", "node2.example.com"})
@@ -276,11 +380,16 @@ auto config = AlternatorConfig::builder()
     .build();
 ```
 
-`KeyRouteAffinityType::None` disables affinity. `Rmw` selects read-before-write
-operations; `AnyWrite` selects all supported writes. The shorthand
-`.key_route_affinity(KeyRouteAffinityType::Rmw)` is also supported.
+`KeyRouteAffinityConfig::disabled()` disables affinity. `builder().type(...)`
+defaults to `Rmw`; `type()` returns `std::nullopt` on a disabled value. `Rmw` selects read-before-write operations; `AnyWrite` selects all
+supported writes. `KeyRouteAffinityConfig::enabled(KeyRouteAffinityType::Rmw)` is
+a shorthand for a type with no known partition keys. `build()` rejects empty
+partition key names and two different keys for the same table.
 
 Missing partition-key names are discovered asynchronously with `DescribeTable`.
+`partition_key_discovery(attempts, initial_backoff)` sets the number of
+attempts (default 3) and the initial backoff (default 100 ms), which doubles
+after each attempt.
 Until metadata arrives, operations use ordinary routing. Rack scopes widen to
 those datacenters for eligible affinity writes, preserving explicit fallback
 order. Batch writes vote for preferred coordinators using their usable keys.
@@ -294,45 +403,78 @@ require zlib at build time:
 ```cpp
 auto config = AlternatorConfig::builder()
     .seed_hosts({"node1.example.com"})
-    .request_compression(RequestCompression::enabled(
-        CompressionAlgorithm::Gzip, CompressionLevel{}, 1024))
-    .response_compression(ResponseCompression::enabled_many({
-        ResponseCompressionAlgorithm::Gzip,
-        ResponseCompressionAlgorithm::Deflate}))
-    .optimize_headers(true)
+    .request_compression(RequestCompression::builder()
+        .algorithm(CompressionAlgorithm::Deflate)
+        .level(CompressionLevel::best())
+        .min_size(4096)
+        .build())
+    .response_compression(ResponseCompression::enabled({
+        CompressionAlgorithm::Gzip,
+        CompressionAlgorithm::Deflate}))
+    .header_optimization(HeaderOptimization::enabled())
     .build();
 ```
 
+`RequestCompression::enabled()` compresses request bodies of at least 1024 bytes
+with gzip at zlib's default level; `RequestCompression::builder()` changes the
+algorithm, level and minimum size.
 `RequestCompression::disabled()` and `ResponseCompression::disabled()` turn off
-the corresponding feature. `ResponseCompression::enabled_all()` enables both
-built-in response algorithms. `CompressionLevel::fast()`, `best()`, and `none()`
-select zlib levels; `CompressionLevel{}` selects the zlib default.
+the corresponding feature; `ResponseCompression::enabled(...)` and
+`ResponseCompression::custom(...)` reject an empty list. `ResponseCompression::enabled()` enables both built-in response
+algorithms. `CompressionLevel::fast()` and `best()` select zlib levels;
+`CompressionLevel{}` and `CompressionLevel::default_level()` select the zlib default.
 
-For custom encodings, `request_compression(...)` also accepts a
-`std::shared_ptr<HttpRequestCompressor>`, and `response_compression(...)` accepts a
-vector of `std::shared_ptr<HttpContentEncodingDecoder>`. Each advertised response
+For custom encodings, use `RequestCompression::custom(...)` with a
+`std::shared_ptr<const RequestCompressor>` and `ResponseCompression::custom(...)`
+with a vector of `std::shared_ptr<const ResponseDecoder>`. Each advertised response
 encoding must have one decoder. This C++ implementation rejects response encodings
 that were not configured. Configure only encodings supported by your deployment.
 
 Header optimization keeps headers required by Alternator and every header named
-by a request's SigV4 `SignedHeaders`. `optimize_headers(false)` retains the SDK's
-normal headers. `user_agent(...)` sets the final client identification;
-`without_user_agent()` removes that identification.
+by a request's SigV4 `SignedHeaders`. `HeaderOptimization::disabled()` retains the
+SDK's normal headers, `HeaderOptimization::allowlist({...})` sends only the named
+headers, and `HeaderOptimization::custom(...)` installs a
+`std::shared_ptr<const HeaderOptimizationPolicy>`; `allowlist()` on a value
+returns the headers given to `allowlist(...)`. Header names must be HTTP
+tokens. Every request needs `Host`,
+`X-Amz-Target` and `Content-Length`, and response compression needs
+`Accept-Encoding`: `allowlist(...)` rejects a list without the first three, and
+`build()` rejects any policy that drops a header the configuration needs. `user_agent(...)` sets the
+final client identification; `user_agent("")` removes it.
 
 ## C++ transport settings
 
 Persistent SDK connections are enabled by default, bounded by
 `max_connections(...)` (100). Discovery also reuses its libcurl connections;
-`reuse_discovery_connections(false)` disables that reuse.
+`DiscoveryConfig::builder().reuse_connections(false)` disables that reuse.
 
-`retry_config(...)` accepts an AWS C++ `RetryStrategy`, and `timeout_config(...)`
-accepts a duration for SDK request timeouts. `connect_timeout(...)` sets the
+`retry_policy(...)` selects the AWS C++ `RetryStrategy`.
+`RetryPolicy::per_client(factory)` calls the factory once per
+`AlternatorClient::from_conf()`, so clients do not share retry state such as the
+retry quota; `RetryPolicy::shared(strategy)` gives every client the same
+strategy and state; `RetryPolicy::kind()` tells which of the three a policy is.
+`request_timeout(...)` accepts a positive duration for SDK request timeouts
+(10 seconds by default), or `std::nullopt` for none. `connect_timeout(...)` sets the
 connection timeout. These use C++ transport types in place of Rust SDK types.
 
-`verify_ssl(...)` and `ca_file(...)` configure TLS verification for both discovery
-and SDK requests. `client_certificate_file(...)` and `client_private_key_file(...)`
-configure discovery client certificates; the stock AWS C++ client has no matching
-per-client certificate fields.
+`tls(...)` applies to both discovery and DynamoDB requests. Its settings take
+effect only with `Scheme::Https`; with `Scheme::Http` they are accepted and kept
+but ignored, so one configuration can switch schemes without dropping them.
+`TlsTrust` and `TlsClientIdentity` each hold one choice, so a CA given twice or
+a certificate without its key cannot be written. Their factories reject empty
+paths, PEM text without a `-----BEGIN` block, and PEM text when libcurl is older
+than 7.77. Files are not read by `build()`: libcurl opens them for every new
+connection, so a replaced CA bundle or certificate is picked up without a new
+client, and a missing file fails those connections. The AWS adapter applies the client certificate
+and session cache through its own subclass of the SDK's curl HTTP client, so it
+requires the libcurl development package.
+
+The client does not check the server's host name, only that its certificate
+chains to a trusted CA. It connects to the IP addresses that discovery returns,
+and certificates are usually issued for DNS names, so the check would reject
+every discovered node. Any certificate signed by a trusted CA is therefore
+accepted for any node: trust a CA that signs only your cluster's certificates
+(`TlsTrust::ca_file(...)` or `ca_pem(...)`) rather than the system store.
 
 ## Migrating the previous API
 
@@ -344,13 +486,18 @@ helpers now live under `detail` and are not a supported application API.
 |---|---|
 | Helper constructor's initial nodes | `.seed_hosts(...)` |
 | `cfg.aws_region` | `.region(...)` |
-| `cfg.nodes_list_update_period` | `.active_interval(...)` |
-| `cfg.idle_nodes_list_update_period` | `.idle_interval(...)` |
-| `cfg.credentials` | `.credentials_provider(...)` |
+| `cfg.nodes_list_update_period` | `DiscoveryConfig::builder().active_interval(...)` |
+| `cfg.idle_nodes_list_update_period` | `DiscoveryConfig::builder().idle_interval(...)` |
+| `cfg.credentials` | `.auth(Auth::static_credentials(access_key_id, secret_access_key))` |
+| `cfg.http_client_timeout`, `cfg.retry_strategy` | `.request_timeout(...)`, `.retry_policy(RetryPolicy::shared(...))` |
+| `cfg.request_compressor`, `cfg.content_encoding_decoders` | `RequestCompression::custom(...)`, `ResponseCompression::custom(...)` |
+| `cfg.without_discovery` | `.discovery(DiscoveryConfig::disabled())` with one seed |
 | `NewRackScope`, `NewDCScope`, `NewClusterScope` | `RoutingScope::from_rack`, `from_datacenter`, `from_cluster` |
 | Nested fallback constructor arguments | `.with_fallback(...)` |
 | `KeyRouteAffinityMode::ReadBeforeWrite` | `KeyRouteAffinityType::Rmw` |
-| Mutable affinity fields | `KeyRouteAffinityConfig::builder().with_type(...).with_pk_info(...)` |
+| Mutable affinity fields | `KeyRouteAffinityConfig::builder().type(type).partition_key(...)` |
+| `HttpRequestCompressor`, `HttpContentEncodingDecoder` | `RequestCompressor`, `ResponseDecoder` |
+| PascalCase methods such as `GetActiveNodes()`, `Url::ToString()`, `QueryPlan::Next()` | snake_case: `active_nodes()`, `to_string()`, `next()` |
 | `helper.NewDynamoDB()` | `AlternatorClient::from_conf(config)` |
 | `helper.ApplyToSDKOptions(options)` | `AlternatorClient::sdk_options()` before SDK initialization |
 | SDK `GetItem`, `PutItem`, etc. | Client `get_item`, `put_item`, etc. |
@@ -382,9 +529,11 @@ auto config = scylladb::alternator::AlternatorConfig::builder()
     .port(8080)
     .build();
 scylladb::alternator::AlternatorLiveNodes nodes(config);
-nodes.UpdateLiveNodes();
-auto target = nodes.NextNode();
+nodes.update_live_nodes();
+auto target = nodes.next_node();
 ```
 
-Core discovery uses `discovery_timeout(...)` and the configured routing scope.
-Use `Start()` and `Stop()` for background refreshes, or refresh manually as above.
+Core discovery uses the `DiscoveryConfig` timeout and the configured routing scope.
+`CurlHttpClient(config)` and `make_default_http_client(config)` build the same
+discovery HTTP client from an `AlternatorConfig`.
+Use `start()` and `stop()` for background refreshes, or refresh manually as above.

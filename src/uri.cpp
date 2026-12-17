@@ -36,15 +36,15 @@ Url::Url(std::string scheme_value, std::string host_value, std::uint16_t port_va
     , host(std::move(host_value))
     , port(port_value) {}
 
-Url Url::FromHostPort(std::string scheme, std::string host, std::uint16_t port) {
+Url Url::from_host_port(std::string scheme, std::string host, std::uint16_t port) {
     return Url(std::move(scheme), std::move(host), port);
 }
 
-bool Url::Empty() const {
+bool Url::empty() const {
     return host.empty();
 }
 
-std::string Url::Authority() const {
+std::string Url::authority() const {
     std::ostringstream out;
     out << FormatHostForAuthority(host);
     if (port != 0) {
@@ -53,13 +53,13 @@ std::string Url::Authority() const {
     return out.str();
 }
 
-std::string Url::ToString() const {
+std::string Url::to_string() const {
     if (host.empty()) {
         return {};
     }
 
     std::ostringstream out;
-    out << scheme << "://" << Authority();
+    out << scheme << "://" << authority();
     if (!path.empty()) {
         out << path;
     }
@@ -69,7 +69,7 @@ std::string Url::ToString() const {
     return out.str();
 }
 
-Url Url::WithPathAndQuery(std::string path_value, std::string query_value) const {
+Url Url::with_path_and_query(std::string path_value, std::string query_value) const {
     Url out = *this;
     out.path = std::move(path_value);
     out.query = std::move(query_value);
@@ -89,7 +89,7 @@ bool operator!=(const Url& lhs, const Url& rhs) {
 }
 
 bool operator<(const Url& lhs, const Url& rhs) {
-    return lhs.ToString() < rhs.ToString();
+    return lhs.to_string() < rhs.to_string();
 }
 
 } // namespace scylladb::alternator

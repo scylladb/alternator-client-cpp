@@ -16,6 +16,8 @@
 
 #include "http_compression.h"
 
+#include <scylladb/alternator/detail/zlib_compression.h>
+
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
 #include <zlib.h>
 #endif
@@ -40,7 +42,7 @@ namespace {
 
 struct ContentEncodingDecoderEntry {
     std::string encoding;
-    std::shared_ptr<HttpContentEncodingDecoder> decoder;
+    std::shared_ptr<const ResponseDecoder> decoder;
 };
 
 [[nodiscard]] std::string TrimAscii(std::string value) {
@@ -196,12 +198,12 @@ void DeflateBody(std::istream& input, std::ostream& output, int window_bits, int
 }
 
 [[nodiscard]] std::string NormalizeRequestEncoding(
-    const std::shared_ptr<HttpRequestCompressor>& request_compressor) {
+    const std::shared_ptr<const RequestCompressor>& request_compressor) {
     if (!request_compressor) {
         return {};
     }
 
-    auto encoding = NormalizeResponseEncoding(request_compressor->ContentEncoding());
+    auto encoding = NormalizeResponseEncoding(request_compressor->content_encoding());
     if (encoding.empty()) {
         throw std::invalid_argument("request_compressor must not advertise an empty encoding");
     }
@@ -212,14 +214,14 @@ void DeflateBody(std::istream& input, std::ostream& output, int window_bits, int
 }
 
 [[nodiscard]] std::vector<ContentEncodingDecoderEntry> BuildDecoderEntries(
-    const std::vector<std::shared_ptr<HttpContentEncodingDecoder>>& content_encoding_decoders) {
+    const std::vector<std::shared_ptr<const ResponseDecoder>>& content_encoding_decoders) {
     std::vector<ContentEncodingDecoderEntry> entries;
     for (const auto& decoder : content_encoding_decoders) {
         if (!decoder) {
             throw std::invalid_argument("content_encoding_decoders must not contain null values");
         }
 
-        const auto accepted_encodings = decoder->AcceptedResponseEncodings();
+        const auto accepted_encodings = decoder->accepted_encodings();
         if (accepted_encodings.empty()) {
             throw std::invalid_argument("content_encoding_decoders must advertise at least one encoding");
         }
@@ -269,7 +271,7 @@ void DeflateBody(std::istream& input, std::ostream& output, int window_bits, int
 } // namespace
 
 std::string BuildRequestContentEncodingValue(
-    const std::shared_ptr<HttpRequestCompressor>& request_compressor) {
+    const std::shared_ptr<const RequestCompressor>& request_compressor) {
     return NormalizeRequestEncoding(request_compressor);
 }
 
@@ -285,7 +287,7 @@ std::string NormalizeResponseEncoding(std::string encoding) {
 }
 
 std::string BuildAcceptEncodingValue(
-    const std::vector<std::shared_ptr<HttpContentEncodingDecoder>>& content_encoding_decoders) {
+    const std::vector<std::shared_ptr<const ResponseDecoder>>& content_encoding_decoders) {
     std::string value;
     for (const auto& entry : BuildDecoderEntries(content_encoding_decoders)) {
         if (!value.empty()) {
@@ -326,10 +328,6 @@ std::string FindHttpHeaderValue(const std::string& headers, const std::string& n
     return value;
 }
 
-} // namespace scylladb::alternator::detail
-
-namespace scylladb::alternator {
-
 ZlibRequestCompressor::ZlibRequestCompressor(std::uint64_t min_size_bytes, int level, std::string encoding)
     : min_size_bytes_(min_size_bytes), level_(level), encoding_(std::move(encoding)) {
     if (level < -1 || level > 9 || (encoding_ != "gzip" && encoding_ != "deflate")) {
@@ -340,11 +338,11 @@ ZlibRequestCompressor::ZlibRequestCompressor(std::uint64_t min_size_bytes, int l
 #endif
 }
 
-std::string ZlibRequestCompressor::ContentEncoding() const {
+std::string ZlibRequestCompressor::content_encoding() const {
     return encoding_;
 }
 
-bool ZlibRequestCompressor::Compress(
+bool ZlibRequestCompressor::compress(
     std::istream& input,
     std::uint64_t input_size,
     std::ostream& output) const {
@@ -365,11 +363,11 @@ bool ZlibRequestCompressor::Compress(
 ZlibContentEncodingDecoder::ZlibContentEncodingDecoder(std::vector<std::string> accepted_response_encodings)
     : accepted_response_encodings_(detail::NormalizeZlibResponseEncodings(std::move(accepted_response_encodings))) {}
 
-std::vector<std::string> ZlibContentEncodingDecoder::AcceptedResponseEncodings() const {
+std::vector<std::string> ZlibContentEncodingDecoder::accepted_encodings() const {
     return accepted_response_encodings_;
 }
 
-std::string ZlibContentEncodingDecoder::Decode(std::string body, const std::string& content_encoding) const {
+std::string ZlibContentEncodingDecoder::decode(std::string body, const std::string& content_encoding) const {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     const auto normalized = detail::NormalizeResponseEncoding(content_encoding);
     if (normalized == "gzip") {
@@ -386,14 +384,10 @@ std::string ZlibContentEncodingDecoder::Decode(std::string body, const std::stri
 #endif
 }
 
-} // namespace scylladb::alternator
-
-namespace scylladb::alternator::detail {
-
 std::string DecodeHttpResponseBody(
     std::string body,
     const std::string& content_encoding,
-    const std::vector<std::shared_ptr<HttpContentEncodingDecoder>>& content_encoding_decoders) {
+    const std::vector<std::shared_ptr<const ResponseDecoder>>& content_encoding_decoders) {
     auto encodings = ParseContentEncodings(content_encoding);
     if (encodings.empty()) {
         return body;
@@ -408,7 +402,7 @@ std::string DecodeHttpResponseBody(
         if (decoder_entry == nullptr) {
             throw std::runtime_error("unexpected HTTP content encoding: " + *it);
         }
-        body = decoder_entry->decoder->Decode(std::move(body), *it);
+        body = decoder_entry->decoder->decode(std::move(body), *it);
     }
 
     return body;
