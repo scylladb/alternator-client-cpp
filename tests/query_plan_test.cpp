@@ -34,16 +34,16 @@ TEST(QueryPlan, ReturnsNodesWithoutDuplicates) {
 
     std::set<std::string> seen;
     for (int i = 0; i < 3; ++i) {
-        auto node = plan.Next();
-        ASSERT_FALSE(node.Empty());
+        auto node = plan.next();
+        ASSERT_FALSE(node.empty());
         EXPECT_TRUE(seen.insert(node.host).second);
     }
-    EXPECT_TRUE(plan.Next().Empty());
+    EXPECT_TRUE(plan.next().empty());
 }
 
 TEST(QueryPlan, PreferredNodeComesFirstThenSortedRemaining) {
     Url preferred("http", "b.local", 8080);
-    QueryPlan plan = QueryPlan::WithPreferredNode(
+    QueryPlan plan = QueryPlan::with_preferred_node(
         {{"http", "c.local", 8080},
          preferred,
          {"http", "a.local", 8080},
@@ -51,12 +51,12 @@ TEST(QueryPlan, PreferredNodeComesFirstThenSortedRemaining) {
          {"http", "d.local", 8080}},
         preferred);
 
-    EXPECT_EQ(plan.Next().host, "b.local");
-    EXPECT_EQ(plan.Next().host, "a.local");
-    EXPECT_EQ(plan.Next().host, "c.local");
-    EXPECT_EQ(plan.Next().host, "d.local");
-    EXPECT_EQ(plan.Next().host, "e.local");
-    EXPECT_TRUE(plan.Next().Empty());
+    EXPECT_EQ(plan.next().host, "b.local");
+    EXPECT_EQ(plan.next().host, "a.local");
+    EXPECT_EQ(plan.next().host, "c.local");
+    EXPECT_EQ(plan.next().host, "d.local");
+    EXPECT_EQ(plan.next().host, "e.local");
+    EXPECT_TRUE(plan.next().empty());
 }
 
 TEST(QueryPlan, FirstNodeWithSeedUsesSortedNodes) {
@@ -66,8 +66,8 @@ TEST(QueryPlan, FirstNodeWithSeedUsesSortedNodes) {
         {"http", "node1.example.com", 8043},
     };
 
-    auto first = FirstNodeWithSeed(nodes, 42);
-    auto sorted = SortAndDedupeNodes(nodes);
+    auto first = first_node_with_seed(nodes, 42);
+    auto sorted = sort_and_dedupe_nodes(nodes);
     EXPECT_NE(std::find(sorted.begin(), sorted.end(), first), sorted.end());
     EXPECT_EQ(nodes[0].host, "node2.example.com");
 }
@@ -159,9 +159,9 @@ TEST(QueryPlan, SeededPlanMatchesGoCrossLanguageVectors) {
     for (const auto& tc : cases) {
         SCOPED_TRACE(tc.name);
         auto nodes = MakeTestNodes("node", tc.node_count);
-        QueryPlan plan = QueryPlan::WithSeed(std::move(nodes), tc.seed);
+        QueryPlan plan = QueryPlan::with_seed(std::move(nodes), tc.seed);
         for (const auto& want : tc.want_first6) {
-            EXPECT_EQ(plan.Next().Authority(), want);
+            EXPECT_EQ(plan.next().authority(), want);
         }
     }
 }

@@ -26,12 +26,12 @@ public:
     Url() = default;
     Url(std::string scheme, std::string host, std::uint16_t port);
 
-    static Url FromHostPort(std::string scheme, std::string host, std::uint16_t port);
+    static Url from_host_port(std::string scheme, std::string host, std::uint16_t port);
 
-    [[nodiscard]] bool Empty() const;
-    [[nodiscard]] std::string Authority() const;
-    [[nodiscard]] std::string ToString() const;
-    [[nodiscard]] Url WithPathAndQuery(std::string path, std::string query = {}) const;
+    [[nodiscard]] bool empty() const;
+    [[nodiscard]] std::string authority() const;
+    [[nodiscard]] std::string to_string() const;
+    [[nodiscard]] Url with_path_and_query(std::string path, std::string query = {}) const;
 
     std::string scheme;
     std::string host;

@@ -34,22 +34,37 @@ class HttpClient {
 public:
     virtual ~HttpClient() = default;
 
-    [[nodiscard]] virtual HttpResponse Get(const Url& url) const = 0;
+    [[nodiscard]] virtual HttpResponse get(const Url& url) const = 0;
 };
+
+namespace detail {
+struct Config;
+struct HttpClientAccess;
+} // namespace detail
 
 class CurlHttpClient final : public HttpClient {
 public:
-    explicit CurlHttpClient(detail::Config config);
+    // A /localnodes client for config: its scheme, TLS, connection timeout,
+    // response compression and user agent, with discovery().timeout() bounding
+    // each request.
+    explicit CurlHttpClient(const AlternatorConfig& config);
     ~CurlHttpClient() override;
 
-    [[nodiscard]] HttpResponse Get(const Url& url) const override;
+    CurlHttpClient(const CurlHttpClient&) = delete;
+    CurlHttpClient& operator=(const CurlHttpClient&) = delete;
+
+    [[nodiscard]] HttpResponse get(const Url& url) const override;
 
 private:
-    detail::Config config_;
+    friend struct detail::HttpClientAccess;
+    explicit CurlHttpClient(detail::Config config);
+
+    std::unique_ptr<const detail::Config> config_;
     mutable std::mutex mutex_;
     mutable void* reusable_handle_ = nullptr;
 };
 
-std::shared_ptr<HttpClient> NewDefaultHttpClient(const detail::Config& config);
+// The client AlternatorLiveNodes uses unless given one: a CurlHttpClient.
+std::shared_ptr<HttpClient> make_default_http_client(const AlternatorConfig& config);
 
 } // namespace scylladb::alternator

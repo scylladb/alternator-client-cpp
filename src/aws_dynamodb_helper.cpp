@@ -16,11 +16,13 @@
 
 #include <scylladb/alternator/detail/dynamodb_helper.h>
 
+#include "curl_tls.h"
 #include "http_compression.h"
 
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
+#include <aws/core/auth/signer/AWSAuthV4Signer.h>
 #include <aws/core/client/CoreErrors.h>
 #include <aws/core/http/HttpClient.h>
 #include <aws/core/http/HttpClientFactory.h>
@@ -31,6 +33,9 @@
 #include <aws/core/http/standard/StandardHttpResponse.h>
 #include <aws/core/utils/logging/LogMacros.h>
 #include <aws/core/utils/memory/stl/AWSStringStream.h>
+#include <smithy/interceptor/Interceptor.h>
+#include <smithy/interceptor/InterceptorContext.h>
+#include <aws/dynamodb/DynamoDBClient.h>
 #include <aws/dynamodb/model/AttributeAction.h>
 #include <aws/dynamodb/model/AttributeValueUpdate.h>
 #include <aws/dynamodb/model/BatchWriteItemRequest.h>
@@ -65,9 +70,10 @@ namespace scylladb::alternator::detail {
 namespace {
 
 constexpr char kAllocationTag[] = "ScyllaDBAlternatorAwsAdapter";
+constexpr char kSigningServiceName[] = "dynamodb";
 constexpr char kEndpointOverrideHost[] = "dynamodb.fake.alternator.cluster.node";
 
-struct HeaderOptimizationPolicy {
+struct HeaderFilter {
     bool enabled = false;
     std::set<std::string> allowed_headers;
     bool suppress_user_agent = false;
@@ -112,7 +118,7 @@ bool IsAlternatorEndpoint(const Aws::Http::URI& uri,
     if (SameEndpointHost(host, kEndpointOverrideHost) && port == endpoint_override_port) {
         return true;
     }
-    return MatchesEndpoint(uri, nodes.GetNodes()) || MatchesEndpoint(uri, nodes.GetKnownAffinityNodes());
+    return MatchesEndpoint(uri, nodes.live_nodes()) || MatchesEndpoint(uri, nodes.known_affinity_nodes());
 }
 
 Url UrlFromAwsUri(const Aws::Http::URI& uri) {
@@ -125,7 +131,7 @@ void RewriteRequestEndpoint(const std::shared_ptr<Aws::Http::HttpRequest>& reque
     uri.SetScheme(AwsScheme(node.scheme));
     uri.SetAuthority(Aws::String(BracketIPv6Host(node.host).c_str()));
     uri.SetPort(node.port);
-    request->SetHeaderValue(Aws::Http::HOST_HEADER, Aws::String(node.Authority().c_str()));
+    request->SetHeaderValue(Aws::Http::HOST_HEADER, Aws::String(node.authority().c_str()));
 }
 
 NodeHealthObservation ObservationFromHttpResult(const std::shared_ptr<Aws::Http::HttpResponse>& response) {
@@ -197,39 +203,79 @@ std::size_t PrepareCompressedRequestBodyForReading(Aws::IOStream& body) {
     return static_cast<std::size_t>(size);
 }
 
-void CompressAwsRequestBody(
+// Returns true when it replaced the body with a compressed one.
+bool CompressAwsRequestBody(
     const std::shared_ptr<Aws::Http::HttpRequest>& request,
-    const std::shared_ptr<HttpRequestCompressor>& request_compressor,
+    const std::shared_ptr<const RequestCompressor>& request_compressor,
     const std::string& request_content_encoding) {
     if (!request || !request_compressor || request_content_encoding.empty() ||
         !request->GetContentBody() || request->IsEventStreamRequest() ||
         request->HasTransferEncoding() || request->HasContentEncoding()) {
-        return;
+        return false;
     }
 
     auto& original_body = *request->GetContentBody();
     const auto original_body_size = PrepareOriginalRequestBodyForReading(original_body);
 
     auto compressed_body = Aws::MakeShared<Aws::StringStream>(kAllocationTag);
-    const auto compressed = request_compressor->Compress(
+    const auto compressed = request_compressor->compress(
         original_body,
         original_body_size,
         *compressed_body);
     if (!compressed) {
         RewindForReading(original_body, "HTTP request body");
-        return;
+        return false;
     }
     const auto compressed_body_size = PrepareCompressedRequestBodyForReading(*compressed_body);
     request->SetContentEncoding(Aws::String(request_content_encoding.c_str()));
     request->SetContentLength(Aws::String(std::to_string(compressed_body_size).c_str()));
     request->AddContentBody(std::move(compressed_body));
     request->DeleteHeader("x-amz-content-sha256");
+    return true;
 }
+
+// Compresses the body after the SDK serializes it and before it signs it, so
+// the signature covers the bytes Alternator receives. Alternator checks the
+// signature before it decompresses the body.
+class CompressBeforeSigningInterceptor final : public smithy::interceptor::Interceptor {
+public:
+    explicit CompressBeforeSigningInterceptor(std::shared_ptr<const RequestCompressor> compressor)
+        : compressor_(std::move(compressor))
+        , content_encoding_(detail::BuildRequestContentEncodingValue(compressor_)) {}
+
+    ModifyRequestOutcome ModifyBeforeSigning(smithy::interceptor::InterceptorContext& context) override {
+        auto request = context.GetTransmitRequest();
+        (void)CompressAwsRequestBody(request, compressor_, content_encoding_);
+        return request;
+    }
+
+    ModifyResponseOutcome ModifyBeforeDeserialization(smithy::interceptor::InterceptorContext& context) override {
+        return context.GetTransmitResponse();
+    }
+
+private:
+    std::shared_ptr<const RequestCompressor> compressor_;
+    std::string content_encoding_;
+};
+
+class AlternatorDynamoDBClient final : public Aws::DynamoDB::DynamoDBClient {
+public:
+    AlternatorDynamoDBClient(const Aws::Auth::AWSCredentials& credentials,
+                             std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider,
+                             const Aws::DynamoDB::DynamoDBClientConfiguration& client_config,
+                             std::shared_ptr<const RequestCompressor> compressor)
+        : Aws::DynamoDB::DynamoDBClient(credentials, std::move(endpoint_provider), client_config) {
+        if (compressor) {
+            m_interceptors.emplace_back(
+                Aws::MakeShared<CompressBeforeSigningInterceptor>(kAllocationTag, std::move(compressor)));
+        }
+    }
+};
 
 std::shared_ptr<Aws::Http::HttpResponse> DecodeCompressedAwsResponse(
     const std::shared_ptr<Aws::Http::HttpRequest>& request,
     const std::shared_ptr<Aws::Http::HttpResponse>& response,
-    const std::vector<std::shared_ptr<HttpContentEncodingDecoder>>& content_encoding_decoders) {
+    const std::vector<std::shared_ptr<const ResponseDecoder>>& content_encoding_decoders) {
     if (!request || !response || response->HasClientError() ||
         !response->HasHeader(Aws::Http::CONTENT_ENCODING_HEADER)) {
         return response;
@@ -342,19 +388,19 @@ std::set<std::string> NormalizeHeaderAllowlist(const std::vector<std::string>& h
 
 HeaderOptimizationContext HeaderOptimizationContextFromConfig(const detail::Config& config) {
     return {
-        bool(config.credentials_provider) || !config.credentials.access_key_id.empty() || !config.credentials.secret_access_key.empty(),
+        config.auth.is_signed(),
         !config.user_agent.empty(),
     };
 }
 
-HeaderOptimizationPolicy BuildHeaderOptimizationPolicy(const detail::Config& config) {
-    if (!config.header_optimization) {
+HeaderFilter BuildHeaderFilter(const detail::Config& config) {
+    const auto& policy = detail::ConfigAccess::policy(config.header_optimization);
+    if (!policy) {
         return {false, {}, config.user_agent.empty()};
     }
 
-    auto headers = config.header_optimization->AllowedHeaders(
-        HeaderOptimizationContextFromConfig(config));
-    if (config.request_compressor) {
+    auto headers = policy->allowed_headers(HeaderOptimizationContextFromConfig(config));
+    if (config.request_compression.is_enabled()) {
         headers.push_back(Aws::Http::CONTENT_ENCODING_HEADER);
         headers.push_back(Aws::Http::CONTENT_LENGTH_HEADER);
     }
@@ -412,7 +458,7 @@ bool AddSignedHeaders(const Aws::String& authorization, std::set<std::string>& a
 }
 
 void OptimizeRequestHeaders(const std::shared_ptr<Aws::Http::HttpRequest>& request,
-                            const HeaderOptimizationPolicy& policy) {
+                            const HeaderFilter& policy) {
     if (!request) {
         return;
     }
@@ -461,13 +507,13 @@ Url SelectAttemptNode(const std::shared_ptr<Aws::Http::HttpRequest>& request,
 
     auto current_node = UrlFromAwsUri(request->GetUri());
     if (!SameEndpointHost(current_node.host, kEndpointOverrideHost) &&
-        (IsFirstSdkAttempt(*request) || !MatchesEndpoint(request->GetUri(), nodes->GetNodes()))) {
+        (IsFirstSdkAttempt(*request) || !MatchesEndpoint(request->GetUri(), nodes->live_nodes()))) {
         // Affinity-only endpoints keep the fixed client's existing retry destination.
         return current_node;
     }
 
-    auto node = nodes->NextNode();
-    if (!node.Empty()) {
+    auto node = nodes->next_node();
+    if (!node.empty()) {
         RewriteRequestEndpoint(request, node);
     }
     return node;
@@ -477,11 +523,12 @@ class AlternatorHttpClient final : public Aws::Http::HttpClient {
 public:
     AlternatorHttpClient(std::shared_ptr<AlternatorLiveNodes> nodes,
                          std::uint16_t endpoint_override_port,
-                         std::shared_ptr<HttpRequestCompressor> request_compressor,
-                         std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
-                         HeaderOptimizationPolicy header_optimization,
+                         std::shared_ptr<const RequestCompressor> request_compressor,
+                         std::vector<std::shared_ptr<const ResponseDecoder>> content_encoding_decoders,
+                         HeaderFilter header_optimization,
                          std::shared_ptr<Aws::Http::HttpClient> delegate,
-                         bool preserve_signatures)
+                         bool preserve_signatures,
+                         const Auth& auth = Auth::none())
         : nodes_(std::move(nodes))
         , endpoint_override_port_(endpoint_override_port)
         , request_compressor_(std::move(request_compressor))
@@ -491,6 +538,17 @@ public:
         , header_optimization_(std::move(header_optimization))
         , delegate_(std::move(delegate))
         , preserve_signatures_(preserve_signatures) {
+        if (request_compressor_ && auth.is_signed()) {
+            resign_access_key_ = Aws::String(auth.access_key_id().c_str());
+            resigner_ = Aws::MakeShared<Aws::Client::AWSAuthV4Signer>(
+                kAllocationTag,
+                Aws::MakeShared<Aws::Auth::SimpleAWSCredentialsProvider>(
+                    kAllocationTag,
+                    Aws::Auth::AWSCredentials(auth.access_key_id().c_str(), auth.secret_access_key().c_str(),
+                                              auth.session_token().c_str())),
+                kSigningServiceName, Aws::String(),
+                Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Always);
+        }
         if (!nodes_) {
             throw std::invalid_argument("nodes must not be null");
         }
@@ -507,31 +565,30 @@ public:
             ? (IsAlternatorEndpoint(request->GetUri(), *nodes_, endpoint_override_port_)
                 ? UrlFromAwsUri(request->GetUri()) : Url{})
             : SelectAttemptNode(request, nodes_, endpoint_override_port_);
-        if (!node.Empty() && !accept_encoding_value_.empty() &&
+        if (!node.empty() && !accept_encoding_value_.empty() &&
             !(request->HasHeader(Aws::Http::AUTHORIZATION_HEADER) &&
               request->HasHeader(Aws::Http::ACCEPT_ENCODING_HEADER))) {
             request->SetAcceptEncoding(Aws::String(accept_encoding_value_.c_str()));
         }
-        if (!node.Empty()) {
-            CompressAwsRequestBody(
-                request,
-                request_compressor_,
-                request_content_encoding_);
+        if (!node.empty()) {
+            CompressRequest(request);
+        }
+        if (!node.empty()) {
             OptimizeRequestHeaders(request, header_optimization_);
         }
 
         auto response = delegate_->MakeRequest(request, read_limiter, write_limiter);
-        if (!node.Empty()) {
+        if (!node.empty()) {
             response = DecodeCompressedAwsResponse(
                 request,
                 response,
                 content_encoding_decoders_);
         }
-        if (!node.Empty()) {
+        if (!node.empty()) {
             const auto* captured = request->GetContinueRequestHandler().target<CapturedAffinityPlan>();
             // The process-wide factory can belong to a different helper.
             const auto& health_nodes = captured ? captured->owner_nodes : nodes_;
-            health_nodes->ReportNodeResult(node, ObservationFromHttpResult(response));
+            health_nodes->report_node_result(node, ObservationFromHttpResult(response));
             if (captured) {
                 captured->transport_reported->store(true);
             }
@@ -544,52 +601,94 @@ public:
     }
 
 private:
+    // Alternator checks the signature against the compressed body. Requests
+    // from AlternatorDynamoDBClient arrive compressed and signed. A signed
+    // request from a plain SDK client is compressed and signed again when it
+    // was signed with the configured credentials; with any other credentials
+    // it is sent uncompressed, since its secret key is unknown here.
+    void CompressRequest(const std::shared_ptr<Aws::Http::HttpRequest>& request) const {
+        if (!request->HasHeader(Aws::Http::AUTHORIZATION_HEADER)) {
+            (void)CompressAwsRequestBody(request, request_compressor_, request_content_encoding_);
+            return;
+        }
+        if (!resigner_ || request->GetSigningAccessKey() != resign_access_key_ ||
+            !CompressAwsRequestBody(request, request_compressor_, request_content_encoding_)) {
+            return;
+        }
+        // The signer signs every header present, so drop the old signature.
+        request->DeleteHeader(Aws::Http::AUTHORIZATION_HEADER);
+        request->DeleteHeader(Aws::Http::AWS_DATE_HEADER);
+        const auto region = request->GetSigningRegion();
+        if (!resigner_->SignRequest(*request, region.c_str(), kSigningServiceName, true)) {
+            AWS_LOGSTREAM_ERROR(kAllocationTag, "failed to sign the compressed request again");
+        }
+    }
+
     std::shared_ptr<AlternatorLiveNodes> nodes_;
     std::uint16_t endpoint_override_port_ = 0;
-    std::shared_ptr<HttpRequestCompressor> request_compressor_;
+    std::shared_ptr<const RequestCompressor> request_compressor_;
     std::string request_content_encoding_;
-    std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders_;
+    std::vector<std::shared_ptr<const ResponseDecoder>> content_encoding_decoders_;
     std::string accept_encoding_value_;
-    HeaderOptimizationPolicy header_optimization_;
+    HeaderFilter header_optimization_;
     std::shared_ptr<Aws::Http::HttpClient> delegate_;
     bool preserve_signatures_ = false;
+    Aws::String resign_access_key_;
+    std::shared_ptr<Aws::Client::AWSAuthV4Signer> resigner_;
+};
+
+// The SDK's curl client with the client certificate, private key and TLS
+// session cache settings that ClientConfiguration cannot carry.
+class AlternatorCurlHttpClient final : public Aws::Http::CurlHttpClient {
+public:
+    AlternatorCurlHttpClient(const Aws::Client::ClientConfiguration& client_configuration,
+                             std::shared_ptr<const Config> config)
+        : Aws::Http::CurlHttpClient(client_configuration)
+        , config_(std::move(config)) {}
+
+protected:
+    void OverrideOptionsOnConnectionHandle(CURL* handle) const override {
+        ApplyClientTlsOptions(handle, *config_);
+    }
+
+private:
+    std::shared_ptr<const Config> config_;
 };
 
 class AlternatorHttpClientFactory final : public Aws::Http::HttpClientFactory {
 public:
-    AlternatorHttpClientFactory(std::shared_ptr<AlternatorLiveNodes> nodes,
-                                std::uint16_t endpoint_override_port,
-                                std::shared_ptr<HttpRequestCompressor> request_compressor,
-                                std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
-                                HeaderOptimizationPolicy header_optimization,
+    AlternatorHttpClientFactory(std::shared_ptr<AlternatorLiveNodes> nodes, std::shared_ptr<const Config> config,
                                 bool preserve_signatures)
         : nodes_(std::move(nodes))
-        , endpoint_override_port_(endpoint_override_port)
-        , request_compressor_(std::move(request_compressor))
-        , content_encoding_decoders_(std::move(content_encoding_decoders))
-        , header_optimization_(std::move(header_optimization))
-        , preserve_signatures_(preserve_signatures) {
+        , config_(std::move(config))
+        , preserve_signatures_(preserve_signatures)
+        , header_optimization_(config_ ? BuildHeaderFilter(*config_) : HeaderFilter{}) {
         if (!nodes_) {
             throw std::invalid_argument("nodes must not be null");
+        }
+        if (!config_) {
+            throw std::invalid_argument("config must not be null");
         }
     }
 
     std::shared_ptr<Aws::Http::HttpClient> CreateHttpClient(
         const Aws::Client::ClientConfiguration& client_configuration) const override {
-        // Keep one SDK platform client behind each wrapper so the SDK-owned
+        // Keep one SDK curl client behind each wrapper so the SDK-owned
         // connection pool can persist across DynamoDB requests.
-        auto delegate = Aws::MakeShared<Aws::Http::PlatformHttpClient>(
+        auto delegate = Aws::MakeShared<AlternatorCurlHttpClient>(
             kAllocationTag,
-            client_configuration);
+            client_configuration,
+            config_);
         return Aws::MakeShared<AlternatorHttpClient>(
             kAllocationTag,
             nodes_,
-            endpoint_override_port_,
-            request_compressor_,
-            content_encoding_decoders_,
+            config_->port,
+            detail::ConfigAccess::compressor(config_->request_compression),
+            detail::ConfigAccess::decoders(config_->response_compression),
             header_optimization_,
             std::move(delegate),
-            preserve_signatures_);
+            preserve_signatures_,
+            config_->auth);
     }
 
     std::shared_ptr<Aws::Http::HttpRequest> CreateHttpRequest(
@@ -612,20 +711,18 @@ public:
     }
 
     void InitStaticState() override {
-        Aws::Http::PlatformHttpClient::InitGlobalState();
+        Aws::Http::CurlHttpClient::InitGlobalState();
     }
 
     void CleanupStaticState() override {
-        Aws::Http::PlatformHttpClient::CleanupGlobalState();
+        Aws::Http::CurlHttpClient::CleanupGlobalState();
     }
 
 private:
     std::shared_ptr<AlternatorLiveNodes> nodes_;
-    std::uint16_t endpoint_override_port_ = 0;
-    std::shared_ptr<HttpRequestCompressor> request_compressor_;
-    std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders_;
-    HeaderOptimizationPolicy header_optimization_;
-    bool preserve_signatures_ = false;
+    std::shared_ptr<const Config> config_;
+    bool preserve_signatures_;
+    HeaderFilter header_optimization_;
 };
 
 std::string EndpointOverride(std::uint16_t port, const std::string& scheme) {
@@ -634,19 +731,10 @@ std::string EndpointOverride(std::uint16_t port, const std::string& scheme) {
 
 std::shared_ptr<Aws::Http::HttpClientFactory> NewAlternatorHttpClientFactory(
     std::shared_ptr<AlternatorLiveNodes> nodes,
-    std::uint16_t endpoint_override_port,
-    std::shared_ptr<HttpRequestCompressor> request_compressor,
-    std::vector<std::shared_ptr<HttpContentEncodingDecoder>> content_encoding_decoders,
-    HeaderOptimizationPolicy header_optimization,
+    std::shared_ptr<const Config> config,
     bool preserve_signatures) {
-    return Aws::MakeShared<AlternatorHttpClientFactory>(
-        kAllocationTag,
-        std::move(nodes),
-        endpoint_override_port,
-        std::move(request_compressor),
-        std::move(content_encoding_decoders),
-        std::move(header_optimization),
-        preserve_signatures);
+    return Aws::MakeShared<AlternatorHttpClientFactory>(kAllocationTag, std::move(nodes), std::move(config),
+                                                        preserve_signatures);
 }
 
 class FixedEndpointProvider final : public Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase {
@@ -677,7 +765,7 @@ public:
 
     Aws::Endpoint::ResolveEndpointOutcome ResolveEndpoint(
         const Aws::DynamoDB::Endpoint::EndpointParameters&) const override {
-        if (node_.Empty()) {
+        if (node_.empty()) {
             return Aws::Endpoint::ResolveEndpointOutcome(
                 Aws::Client::AWSError<Aws::Client::CoreErrors>(
                     Aws::Client::CoreErrors::ENDPOINT_RESOLUTION_FAILURE,
@@ -687,7 +775,7 @@ public:
         }
 
         Aws::Endpoint::AWSEndpoint endpoint;
-        endpoint.SetURL(Aws::String(node_.ToString().c_str()));
+        endpoint.SetURL(Aws::String(node_.to_string().c_str()));
         return Aws::Endpoint::ResolveEndpointOutcome(std::move(endpoint));
     }
 
@@ -730,9 +818,9 @@ AttributeAction ToAttributeAction(Aws::DynamoDB::Model::AttributeAction action) 
 AttributeValue ToAttributeValue(const Aws::DynamoDB::Model::AttributeValue& value) {
     switch (value.GetType()) {
     case Aws::DynamoDB::Model::ValueType::STRING:
-        return AttributeValue::String(std::string(value.GetS().c_str()));
+        return AttributeValue::from_string(std::string(value.GetS().c_str()));
     case Aws::DynamoDB::Model::ValueType::NUMBER:
-        return AttributeValue::Number(std::string(value.GetN().c_str()));
+        return AttributeValue::from_number(std::string(value.GetN().c_str()));
     case Aws::DynamoDB::Model::ValueType::BYTEBUFFER: {
         const auto& buffer = value.AccessB();
         std::vector<std::uint8_t> bytes;
@@ -740,7 +828,7 @@ AttributeValue ToAttributeValue(const Aws::DynamoDB::Model::AttributeValue& valu
             const auto* data = buffer.GetUnderlyingData();
             bytes.assign(data, data + buffer.GetLength());
         }
-        return AttributeValue::Binary(std::move(bytes));
+        return AttributeValue::from_binary(std::move(bytes));
     }
     case Aws::DynamoDB::Model::ValueType::STRING_SET:
     case Aws::DynamoDB::Model::ValueType::NUMBER_SET:
@@ -814,20 +902,20 @@ class RoutingPlanNodesSource final : public NodesSource {
 public:
     explicit RoutingPlanNodesSource(const NodesSource& source) : source_(source) {}
 
-    std::vector<Url> GetActiveNodes() const override {
-        return source_.GetActiveNodes();
+    std::vector<Url> active_nodes() const override {
+        return source_.active_nodes();
     }
-    std::vector<Url> GetActiveKeyRouteAffinityNodes() const override {
-        return ObserveAffinity(source_.GetActiveKeyRouteAffinityNodes());
+    std::vector<Url> active_key_route_affinity_nodes() const override {
+        return ObserveAffinity(source_.active_key_route_affinity_nodes());
     }
-    std::vector<Url> GetQueryPlanNodes() const override {
-        return source_.GetQueryPlanNodes();
+    std::vector<Url> query_plan_nodes() const override {
+        return source_.query_plan_nodes();
     }
-    std::vector<Url> GetQueryPlanNodesForHash(std::int64_t hash) const override {
-        return ObserveAffinity(source_.GetQueryPlanNodesForHash(hash));
+    std::vector<Url> query_plan_nodes_for_hash(std::int64_t hash) const override {
+        return ObserveAffinity(source_.query_plan_nodes_for_hash(hash));
     }
-    std::vector<Url> GetDownNodes() const override {
-        return source_.GetDownNodes();
+    std::vector<Url> down_nodes() const override {
+        return source_.down_nodes();
     }
     bool HasAffinityCandidates() const {
         return has_affinity_candidates_;
@@ -844,7 +932,7 @@ private:
 };
 
 RequestRoutingPlan DefaultQueryPlanFor(const DynamoDBHelper& helper) {
-    return {QueryPlan::FromNodesSource(*helper.Nodes()), false};
+    return {QueryPlan::from_nodes_source(*helper.Nodes()), false};
 }
 
 RequestRoutingPlan PartitionKeyQueryPlanFor(
@@ -852,7 +940,7 @@ RequestRoutingPlan PartitionKeyQueryPlanFor(
     const Aws::Map<Aws::String, Aws::DynamoDB::Model::AttributeValue>& values,
     const Aws::String& table_name) {
     const auto table = std::string(table_name.c_str());
-    const auto key_name = helper.GetPartitionKeyName(table);
+    const auto key_name = helper.partition_key_name(table);
     if (key_name.empty()) {
         return {helper.NewPartitionKeyQueryPlan({}, table), false};
     }
@@ -860,7 +948,7 @@ RequestRoutingPlan PartitionKeyQueryPlanFor(
     try {
         const PartitionKeyMetadata metadata({{table, key_name}});
         RoutingPlanNodesSource source(*helper.Nodes());
-        auto plan = QueryPlanForPartitionKey(
+        auto plan = query_plan_for_partition_key(
             source, PartitionKeyOnlyAttributeMap(values, key_name), table, metadata);
         return {std::move(plan), source.HasAffinityCandidates()};
     } catch (const std::invalid_argument&) {
@@ -894,7 +982,7 @@ RequestRoutingPlan DeleteItemQueryPlanFor(const DynamoDBHelper& helper,
 
 void AddBatchWriteOperationForMissingMetadata(std::vector<BatchWriteOperation>& operations,
                                               const std::string& table_name) {
-    operations.push_back(BatchWriteOperation::Put(table_name, {}));
+    operations.push_back(BatchWriteOperation::put_item(table_name, {}));
 }
 
 void AddBatchWriteOperation(std::vector<BatchWriteOperation>& operations,
@@ -904,7 +992,7 @@ void AddBatchWriteOperation(std::vector<BatchWriteOperation>& operations,
     try {
         auto key_values = PartitionKeyOnlyAttributeMap(values, key_name);
         if (!key_values.empty()) {
-            operations.push_back(BatchWriteOperation::Put(table_name, std::move(key_values)));
+            operations.push_back(BatchWriteOperation::put_item(table_name, std::move(key_values)));
         }
     } catch (const std::invalid_argument&) {
     }
@@ -915,7 +1003,7 @@ std::vector<BatchWriteOperation> BatchWriteOperationsFor(const DynamoDBHelper& h
     std::vector<BatchWriteOperation> operations;
     for (const auto& [table, writes] : request.GetRequestItems()) {
         const auto table_name = std::string(table.c_str());
-        const auto key_name = helper.GetPartitionKeyName(table_name);
+        const auto key_name = helper.partition_key_name(table_name);
         if (key_name.empty()) {
             if (!writes.empty()) {
                 AddBatchWriteOperationForMissingMetadata(operations, table_name);
@@ -970,8 +1058,8 @@ AlternatorEndpointProvider::GetClientContextParameters() const {
 
 Aws::Endpoint::ResolveEndpointOutcome AlternatorEndpointProvider::ResolveEndpoint(
     const Aws::DynamoDB::Endpoint::EndpointParameters&) const {
-    const auto node = nodes_->NextNode();
-    if (node.Empty()) {
+    const auto node = nodes_->next_node();
+    if (node.empty()) {
         return Aws::Endpoint::ResolveEndpointOutcome(
             Aws::Client::AWSError<Aws::Client::CoreErrors>(
                 Aws::Client::CoreErrors::ENDPOINT_RESOLUTION_FAILURE,
@@ -981,25 +1069,25 @@ Aws::Endpoint::ResolveEndpointOutcome AlternatorEndpointProvider::ResolveEndpoin
     }
 
     Aws::Endpoint::AWSEndpoint endpoint;
-    endpoint.SetURL(Aws::String(node.ToString().c_str()));
+    endpoint.SetURL(Aws::String(node.to_string().c_str()));
     return Aws::Endpoint::ResolveEndpointOutcome(std::move(endpoint));
 }
 
 DynamoDBHelper::DynamoDBHelper(std::vector<std::string> initial_nodes,
                                detail::Config config,
-                               std::shared_ptr<HttpClient> discovery_http_client)
-    : nodes_(std::make_shared<AlternatorLiveNodes>(std::move(initial_nodes),
-                                                   config,
-                                                   std::move(discovery_http_client)))
+                               std::shared_ptr<HttpClient> discovery_http_client,
+                               ClientTransport transport)
+    : nodes_(detail::NewSharedLiveNodes(std::move(initial_nodes), config, std::move(discovery_http_client)))
     , config_(std::move(config))
-    , partition_keys_(std::make_shared<PartitionKeyMetadata>(config_.key_route_affinity.partition_key_by_table))
+    , transport_(std::move(transport))
+    , partition_keys_(std::make_shared<PartitionKeyMetadata>(config_.key_route_affinity.partition_keys))
     , partition_key_discovery_(std::make_shared<PartitionKeyDiscoveryState>()) {
-    nodes_->Start();
+    nodes_->start();
 }
 
 DynamoDBHelper::~DynamoDBHelper() {
     WaitForPartitionKeyDiscovery();
-    Stop();
+    stop();
 }
 
 std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDB() const {
@@ -1052,26 +1140,14 @@ Aws::DynamoDB::Model::BatchWriteItemOutcome DynamoDBHelper::BatchWriteItem(
 std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBWithEndpointProvider(
     std::shared_ptr<Aws::DynamoDB::Endpoint::DynamoDBEndpointProviderBase> endpoint_provider,
     const Aws::DynamoDB::DynamoDBClientConfiguration& client_config) const {
-    if (config_.credentials_provider) {
-        return Aws::MakeShared<Aws::DynamoDB::DynamoDBClient>(
-            "ScyllaDBAlternatorDynamoDBClient", config_.credentials_provider,
-            std::move(endpoint_provider), client_config);
-    }
-    if (config_.anonymous_credentials || !config_.credentials.access_key_id.empty() || !config_.credentials.secret_access_key.empty()) {
-        Aws::Auth::AWSCredentials credentials(
-            Aws::String(config_.credentials.access_key_id.c_str()),
-            Aws::String(config_.credentials.secret_access_key.c_str()));
-        return Aws::MakeShared<Aws::DynamoDB::DynamoDBClient>(
-            "ScyllaDBAlternatorDynamoDBClient",
-            credentials,
-            std::move(endpoint_provider),
-            client_config);
-    }
-
-    return Aws::MakeShared<Aws::DynamoDB::DynamoDBClient>(
+    // Empty credentials (Auth::none()) make the SDK skip signing.
+    const auto& auth = config_.auth;
+    return Aws::MakeShared<AlternatorDynamoDBClient>(
         "ScyllaDBAlternatorDynamoDBClient",
-        client_config,
-        std::move(endpoint_provider));
+        Aws::Auth::AWSCredentials(auth.access_key_id().c_str(), auth.secret_access_key().c_str(),
+                                  auth.session_token().c_str()),
+        std::move(endpoint_provider), client_config,
+        detail::ConfigAccess::compressor(config_.request_compression));
 }
 
 std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBForNode(const Url& node) const {
@@ -1094,8 +1170,8 @@ std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBForQue
     if (!affinity) {
         AttachNodeErrorReporter(request);
     }
-    const auto node = plan.Next();
-    if (node.Empty()) {
+    const auto node = plan.next();
+    if (node.empty()) {
         if (affinity) {
             AttachNodeErrorReporter(request);
         }
@@ -1104,7 +1180,7 @@ std::shared_ptr<Aws::DynamoDB::DynamoDBClient> DynamoDBHelper::NewDynamoDBForQue
     if (affinity) {
         auto captured = std::make_shared<std::vector<Url>>();
         captured->push_back(node);
-        for (auto next = plan.Next(); !next.Empty(); next = plan.Next()) {
+        for (auto next = plan.next(); !next.empty(); next = plan.next()) {
             captured->push_back(next);
         }
         const auto previous_retry_handler = request.GetRequestRetryHandler();
@@ -1137,32 +1213,29 @@ std::shared_ptr<AlternatorEndpointProvider> DynamoDBHelper::NewEndpointProvider(
 }
 
 std::shared_ptr<Aws::Http::HttpClientFactory> DynamoDBHelper::NewHttpClientFactory() const {
-    return NewAlternatorHttpClientFactory(
-        nodes_,
-        config_.port,
-        config_.request_compressor,
-        config_.content_encoding_decoders,
-        BuildHeaderOptimizationPolicy(config_),
-        config_.preserve_signatures);
+    return NewAlternatorHttpClientFactory(nodes_, std::make_shared<const Config>(config_),
+                                          transport_.preserve_signatures);
 }
 
 Aws::DynamoDB::DynamoDBClientConfiguration DynamoDBHelper::NewClientConfiguration() const {
     Aws::DynamoDB::DynamoDBClientConfiguration client_config;
-    client_config.retryStrategy = config_.retry_strategy;
-    client_config.region = Aws::String(config_.aws_region.c_str());
-    client_config.scheme = AwsScheme(config_.scheme);
-    client_config.verifySSL = config_.verify_ssl;
+    client_config.retryStrategy = transport_.retry_strategy;
+    client_config.region = Aws::String(config_.region.c_str());
+    client_config.scheme = AwsScheme(SchemeName(config_.scheme));
+    client_config.verifySSL = config_.tls.trust.verifies_peer();
     client_config.maxConnections = config_.max_connections;
     client_config.connectTimeoutMs = static_cast<long>(config_.connect_timeout.count());
-    client_config.httpRequestTimeoutMs = static_cast<long>(config_.http_client_timeout.count());
-    client_config.requestTimeoutMs = static_cast<long>(config_.http_client_timeout.count());
-    client_config.endpointOverride = Aws::String(EndpointOverride(config_.port, config_.scheme).c_str());
+    // Zero means no timeout to the AWS SDK.
+    const auto request_timeout = config_.request_timeout.value_or(std::chrono::milliseconds::zero());
+    client_config.httpRequestTimeoutMs = static_cast<long>(request_timeout.count());
+    client_config.requestTimeoutMs = static_cast<long>(request_timeout.count());
+    client_config.endpointOverride = Aws::String(EndpointOverride(config_.port, SchemeName(config_.scheme)).c_str());
 
-    if (!config_.transport_id.empty()) {
-        client_config.endpointOverride = Aws::String(config_.transport_id.c_str());
+    if (!transport_.id.empty()) {
+        client_config.endpointOverride = Aws::String(transport_.id.c_str());
     }
-    if (!config_.ca_file.empty()) {
-        client_config.caFile = Aws::String(config_.ca_file.c_str());
+    if (!config_.tls.trust.ca_file().empty()) {
+        client_config.caFile = Aws::String(config_.tls.trust.ca_file().c_str());
     }
     if (!config_.user_agent.empty()) {
         client_config.userAgent = Aws::String(config_.user_agent.c_str());
@@ -1176,50 +1249,35 @@ std::shared_ptr<AlternatorLiveNodes> DynamoDBHelper::Nodes() const {
 
 void DynamoDBHelper::ApplyToSDKOptions(Aws::SDKOptions& options) const {
     auto nodes = nodes_;
-    const auto port = config_.port;
-    const auto request_compressor = config_.request_compressor;
-    const auto content_encoding_decoders = config_.content_encoding_decoders;
-    const auto header_optimization = BuildHeaderOptimizationPolicy(config_);
-    const auto preserve_signatures = config_.preserve_signatures;
-    options.httpOptions.httpClientFactory_create_fn = [
-        nodes,
-        port,
-        request_compressor,
-        content_encoding_decoders,
-        header_optimization,
-        preserve_signatures] {
-        return NewAlternatorHttpClientFactory(
-            nodes,
-            port,
-            request_compressor,
-            content_encoding_decoders,
-            header_optimization,
-            preserve_signatures);
+    auto config = std::make_shared<const Config>(config_);
+    const bool preserve_signatures = transport_.preserve_signatures;
+    options.httpOptions.httpClientFactory_create_fn = [nodes, config, preserve_signatures] {
+        return NewAlternatorHttpClientFactory(nodes, config, preserve_signatures);
     };
 }
 
-void DynamoDBHelper::Start() {
-    nodes_->Start();
+void DynamoDBHelper::start() {
+    nodes_->start();
 }
 
-void DynamoDBHelper::Stop() {
-    nodes_->Stop();
+void DynamoDBHelper::stop() {
+    nodes_->stop();
 }
 
-void DynamoDBHelper::UpdateLiveNodes() {
-    nodes_->UpdateLiveNodes();
+void DynamoDBHelper::update_live_nodes() {
+    nodes_->update_live_nodes();
 }
 
-void DynamoDBHelper::ReportNodeResult(const Url& node, NodeHealthObservation observation) {
-    nodes_->ReportNodeResult(node, observation);
+void DynamoDBHelper::report_node_result(const Url& node, NodeHealthObservation observation) {
+    nodes_->report_node_result(node, observation);
 }
 
-void DynamoDBHelper::SetPartitionKeyName(const std::string& table_name, std::string partition_key_name) {
-    partition_keys_->SetPartitionKeyName(table_name, std::move(partition_key_name));
+void DynamoDBHelper::set_partition_key_name(const std::string& table_name, std::string partition_key_name) {
+    partition_keys_->set_partition_key_name(table_name, std::move(partition_key_name));
 }
 
-std::string DynamoDBHelper::GetPartitionKeyName(const std::string& table_name) const {
-    return partition_keys_->GetPartitionKeyName(table_name);
+std::string DynamoDBHelper::partition_key_name(const std::string& table_name) const {
+    return partition_keys_->partition_key_name(table_name);
 }
 
 bool DynamoDBHelper::UpdatePartitionKeyName(const std::string& table_name) const {
@@ -1231,7 +1289,7 @@ bool DynamoDBHelper::UpdatePartitionKeyName(const std::string& table_name) const
     for (std::uint32_t attempt = 1; attempt <= config_.key_route_affinity.partition_key_discovery_attempts; ++attempt) {
         const auto key_name = DiscoverPartitionKeyName(table_name);
         if (!key_name.empty()) {
-            partition_keys_->SetPartitionKeyName(table_name, key_name);
+            partition_keys_->set_partition_key_name(table_name, key_name);
             return true;
         }
         if (attempt == config_.key_route_affinity.partition_key_discovery_attempts) {
@@ -1247,18 +1305,18 @@ bool DynamoDBHelper::UpdatePartitionKeyName(const std::string& table_name) const
 
 bool DynamoDBHelper::ShouldUseKeyRouteAffinityForWrite(WriteOperationKind kind,
                                                        const WriteOperationOptions& options) const {
-    return ShouldUseKeyRouteAffinity(config_.key_route_affinity.mode, kind, options);
+    return should_use_key_route_affinity(config_.key_route_affinity.type, kind, options);
 }
 
 QueryPlan DynamoDBHelper::NewPartitionKeyQueryPlan(const AttributeMap& values,
                                                    const std::string& table_name) const {
-    if (partition_keys_->GetPartitionKeyName(table_name).empty()) {
+    if (partition_keys_->partition_key_name(table_name).empty()) {
         TriggerPartitionKeyDiscovery(table_name);
         return DefaultQueryPlan();
     }
 
     try {
-        return QueryPlanForPartitionKey(*nodes_, values, table_name, *partition_keys_);
+        return query_plan_for_partition_key(*nodes_, values, table_name, *partition_keys_);
     } catch (const std::invalid_argument&) {
         return DefaultQueryPlan();
     }
@@ -1273,23 +1331,23 @@ std::pair<QueryPlan, bool> DynamoDBHelper::NewBatchWriteRoutingPlan(
     TriggerPartitionKeyDiscoveryForMissingMetadata(operations);
     try {
         RoutingPlanNodesSource source(*nodes_);
-        auto plan = QueryPlanForBatchWrite(source, operations, *partition_keys_);
+        auto plan = query_plan_for_batch_write(source, operations, *partition_keys_);
         return {std::move(plan), source.HasAffinityCandidates()};
     } catch (const std::invalid_argument&) {
         return {DefaultQueryPlan(), false};
     }
 }
 
-void DynamoDBHelper::CheckIfRackAndDatacenterSetCorrectly() {
-    nodes_->CheckIfRackAndDatacenterSetCorrectly();
+void DynamoDBHelper::check_if_rack_and_datacenter_set_correctly() {
+    nodes_->check_if_rack_and_datacenter_set_correctly();
 }
 
-bool DynamoDBHelper::CheckIfRackDatacenterFeatureIsSupported() {
-    return nodes_->CheckIfRackDatacenterFeatureIsSupported();
+bool DynamoDBHelper::check_if_rack_datacenter_feature_is_supported() {
+    return nodes_->check_if_rack_datacenter_feature_is_supported();
 }
 
 void DynamoDBHelper::TriggerPartitionKeyDiscovery(const std::string& table_name) const {
-    if (table_name.empty() || !partition_keys_->GetPartitionKeyName(table_name).empty()) {
+    if (table_name.empty() || !partition_keys_->partition_key_name(table_name).empty()) {
         return;
     }
 
@@ -1328,7 +1386,7 @@ void DynamoDBHelper::TriggerPartitionKeyDiscoveryForMissingMetadata(
     const std::vector<BatchWriteOperation>& operations) const {
     std::set<std::string> missing_tables;
     for (const auto& operation : operations) {
-        if (partition_keys_->GetPartitionKeyName(operation.table_name).empty()) {
+        if (partition_keys_->partition_key_name(operation.table_name).empty()) {
             missing_tables.insert(operation.table_name);
         }
     }
@@ -1353,8 +1411,8 @@ void DynamoDBHelper::WaitForPartitionKeyDiscovery() const {
 
 std::string DynamoDBHelper::DiscoverPartitionKeyName(const std::string& table_name) const {
     auto client_config = NewClientConfiguration();
-    client_config.httpRequestTimeoutMs = static_cast<long>(config_.discovery_timeout.count());
-    client_config.requestTimeoutMs = static_cast<long>(config_.discovery_timeout.count());
+    client_config.httpRequestTimeoutMs = static_cast<long>(config_.discovery.timeout.count());
+    client_config.requestTimeoutMs = static_cast<long>(config_.discovery.timeout.count());
     auto client = NewDynamoDBWithEndpointProvider(NewEndpointProvider(), client_config);
     Aws::DynamoDB::Model::DescribeTableRequest request;
     request.SetTableName(Aws::String(table_name.c_str()));
@@ -1380,7 +1438,7 @@ std::string DynamoDBHelper::DiscoverPartitionKeyName(const std::string& table_na
 }
 
 QueryPlan DynamoDBHelper::DefaultQueryPlan() const {
-    return QueryPlan::FromNodesSource(*nodes_);
+    return QueryPlan::from_nodes_source(*nodes_);
 }
 
 } // namespace scylladb::alternator::detail

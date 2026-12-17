@@ -25,12 +25,12 @@ namespace scylladb::alternator {
 PartitionKeyMetadata::PartitionKeyMetadata(std::map<std::string, std::string> partition_key_by_table)
     : partition_key_by_table_(std::move(partition_key_by_table)) {}
 
-void PartitionKeyMetadata::SetPartitionKeyName(const std::string& table_name, std::string partition_key_name) {
+void PartitionKeyMetadata::set_partition_key_name(const std::string& table_name, std::string partition_key_name) {
     std::lock_guard<std::mutex> lock(mutex_);
     partition_key_by_table_[table_name] = std::move(partition_key_name);
 }
 
-std::string PartitionKeyMetadata::GetPartitionKeyName(const std::string& table_name) const {
+std::string PartitionKeyMetadata::partition_key_name(const std::string& table_name) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = partition_key_by_table_.find(table_name);
     if (it == partition_key_by_table_.end()) {
@@ -39,48 +39,48 @@ std::string PartitionKeyMetadata::GetPartitionKeyName(const std::string& table_n
     return it->second;
 }
 
-std::map<std::string, std::string> PartitionKeyMetadata::Snapshot() const {
+std::map<std::string, std::string> PartitionKeyMetadata::snapshot() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return partition_key_by_table_;
 }
 
-AttributeValue AttributeValue::String(std::string value) {
+AttributeValue AttributeValue::from_string(std::string value) {
     AttributeValue out;
     out.type = AttributeValueType::String;
     out.text = std::move(value);
     return out;
 }
 
-AttributeValue AttributeValue::Number(std::string value) {
+AttributeValue AttributeValue::from_number(std::string value) {
     AttributeValue out;
     out.type = AttributeValueType::Number;
     out.text = std::move(value);
     return out;
 }
 
-AttributeValue AttributeValue::Binary(std::vector<std::uint8_t> value) {
+AttributeValue AttributeValue::from_binary(std::vector<std::uint8_t> value) {
     AttributeValue out;
     out.type = AttributeValueType::Binary;
     out.binary = std::move(value);
     return out;
 }
 
-std::int64_t AttributeValue::Hash() const {
+std::int64_t AttributeValue::hash() const {
     if (type == AttributeValueType::Binary) {
-        return HashBinaryAttributeValue(binary);
+        return hash_binary_attribute_value(binary);
     }
-    return HashAttributeValue(type, text);
+    return hash_attribute_value(type, text);
 }
 
-BatchWriteOperation BatchWriteOperation::Put(std::string table_name, AttributeMap item) {
+BatchWriteOperation BatchWriteOperation::put_item(std::string table_name, AttributeMap item) {
     return BatchWriteOperation{std::move(table_name), std::move(item)};
 }
 
-BatchWriteOperation BatchWriteOperation::Delete(std::string table_name, AttributeMap key) {
+BatchWriteOperation BatchWriteOperation::delete_item(std::string table_name, AttributeMap key) {
     return BatchWriteOperation{std::move(table_name), std::move(key)};
 }
 
-bool DoesWriteNeedReadBeforeWrite(WriteOperationKind kind, const WriteOperationOptions& options) {
+bool does_write_need_read_before_write(WriteOperationKind kind, const WriteOperationOptions& options) {
     switch (kind) {
     case WriteOperationKind::PutItem:
         return options.has_expected ||
@@ -119,24 +119,25 @@ bool DoesWriteNeedReadBeforeWrite(WriteOperationKind kind, const WriteOperationO
     return false;
 }
 
-bool ShouldUseKeyRouteAffinity(KeyRouteAffinityType mode,
+bool should_use_key_route_affinity(std::optional<KeyRouteAffinityType> mode,
                                WriteOperationKind kind,
                                const WriteOperationOptions& options) {
-    switch (mode) {
-    case KeyRouteAffinityType::None:
+    if (!mode) {
         return false;
+    }
+    switch (*mode) {
     case KeyRouteAffinityType::Rmw:
-        return DoesWriteNeedReadBeforeWrite(kind, options);
+        return does_write_need_read_before_write(kind, options);
     case KeyRouteAffinityType::AnyWrite:
         return true;
     }
     return false;
 }
 
-std::int64_t HashPartitionKey(const AttributeMap& values,
+std::int64_t hash_partition_key(const AttributeMap& values,
                               const std::string& table_name,
                               const PartitionKeyMetadata& metadata) {
-    const auto key_name = metadata.GetPartitionKeyName(table_name);
+    const auto key_name = metadata.partition_key_name(table_name);
     if (key_name.empty()) {
         throw std::invalid_argument("partition key information not found for table " + table_name);
     }
@@ -144,14 +145,14 @@ std::int64_t HashPartitionKey(const AttributeMap& values,
     if (it == values.end()) {
         throw std::invalid_argument("value for partition key " + key_name + " not found");
     }
-    return it->second.Hash();
+    return it->second.hash();
 }
 
 namespace {
 
 std::vector<Url> DrainPlan(QueryPlan plan) {
     std::vector<Url> out;
-    for (auto node = plan.Next(); !node.Empty(); node = plan.Next()) {
+    for (auto node = plan.next(); !node.empty(); node = plan.next()) {
         out.push_back(std::move(node));
     }
     return out;
@@ -159,7 +160,7 @@ std::vector<Url> DrainPlan(QueryPlan plan) {
 
 void AppendMissingNodes(std::vector<Url>& out, std::vector<Url> nodes) {
     for (auto& node : nodes) {
-        if (!node.Empty() && std::find(out.begin(), out.end(), node) == out.end()) {
+        if (!node.empty() && std::find(out.begin(), out.end(), node) == out.end()) {
             out.push_back(std::move(node));
         }
     }
@@ -168,7 +169,7 @@ void AppendMissingNodes(std::vector<Url>& out, std::vector<Url> nodes) {
 std::vector<Url> NodesMissingFrom(std::vector<Url> nodes, const std::vector<Url>& present) {
     std::vector<Url> out;
     for (auto& node : nodes) {
-        if (!node.Empty() &&
+        if (!node.empty() &&
             std::find(present.begin(), present.end(), node) == present.end() &&
             std::find(out.begin(), out.end(), node) == out.end()) {
             out.push_back(std::move(node));
@@ -181,7 +182,7 @@ std::vector<std::int64_t> BatchWriteHashes(const std::vector<BatchWriteOperation
                                            const PartitionKeyMetadata& metadata) {
     std::vector<std::int64_t> hashes;
     for (const auto& operation : operations) {
-        const auto key_name = metadata.GetPartitionKeyName(operation.table_name);
+        const auto key_name = metadata.partition_key_name(operation.table_name);
         if (key_name.empty()) {
             continue;
         }
@@ -189,7 +190,7 @@ std::vector<std::int64_t> BatchWriteHashes(const std::vector<BatchWriteOperation
         if (value == operation.values.end()) {
             continue;
         }
-        hashes.push_back(value->second.Hash());
+        hashes.push_back(value->second.hash());
     }
     return hashes;
 }
@@ -197,7 +198,7 @@ std::vector<std::int64_t> BatchWriteHashes(const std::vector<BatchWriteOperation
 std::vector<Url> QueryPlanNodesForHashes(const NodesSource& nodes, const std::vector<std::int64_t>& hashes) {
     std::vector<Url> out;
     for (const auto hash : hashes) {
-        AppendMissingNodes(out, nodes.GetQueryPlanNodesForHash(hash));
+        AppendMissingNodes(out, nodes.query_plan_nodes_for_hash(hash));
     }
     return out;
 }
@@ -205,13 +206,13 @@ std::vector<Url> QueryPlanNodesForHashes(const NodesSource& nodes, const std::ve
 std::vector<Url> AffinityNodes(const NodesSource& nodes,
                                const std::vector<BatchWriteOperation>& operations,
                                const PartitionKeyMetadata& metadata) {
-    auto active_nodes = nodes.GetActiveKeyRouteAffinityNodes();
+    auto active_nodes = nodes.active_key_route_affinity_nodes();
     if (!active_nodes.empty()) {
-        return SortAndDedupeNodes(std::move(active_nodes));
+        return sort_and_dedupe_nodes(std::move(active_nodes));
     }
     auto candidates = QueryPlanNodesForHashes(nodes, BatchWriteHashes(operations, metadata));
     if (candidates.empty()) {
-        candidates = nodes.GetQueryPlanNodes();
+        candidates = nodes.query_plan_nodes();
     }
     return candidates;
 }
@@ -225,7 +226,7 @@ std::vector<Url> SelectBatchWritePreferredNodesForCandidates(const std::vector<U
 
     std::map<Url, int> votes;
     for (const auto& operation : operations) {
-        const auto key_name = metadata.GetPartitionKeyName(operation.table_name);
+        const auto key_name = metadata.partition_key_name(operation.table_name);
         if (key_name.empty()) {
             continue;
         }
@@ -234,8 +235,8 @@ std::vector<Url> SelectBatchWritePreferredNodesForCandidates(const std::vector<U
             continue;
         }
 
-        const auto node = FirstNodeWithSeed(candidate_nodes, value->second.Hash());
-        if (!node.Empty()) {
+        const auto node = first_node_with_seed(candidate_nodes, value->second.hash());
+        if (!node.empty()) {
             ++votes[node];
         }
     }
@@ -258,60 +259,60 @@ std::vector<Url> SelectBatchWritePreferredNodesForCandidates(const std::vector<U
         if (lhs_votes != rhs_votes) {
             return lhs_votes > rhs_votes;
         }
-        return lhs.ToString() < rhs.ToString();
+        return lhs.to_string() < rhs.to_string();
     });
     return preferred_nodes;
 }
 
 } // namespace
 
-QueryPlan QueryPlanForPartitionKey(const NodesSource& nodes,
+QueryPlan query_plan_for_partition_key(const NodesSource& nodes,
                                    const AttributeMap& values,
                                    const std::string& table_name,
                                    const PartitionKeyMetadata& metadata) {
-    const auto seed = HashPartitionKey(values, table_name, metadata);
-    auto active_nodes = nodes.GetActiveKeyRouteAffinityNodes();
-    auto query_plan_nodes = nodes.GetQueryPlanNodesForHash(seed);
+    const auto seed = hash_partition_key(values, table_name, metadata);
+    auto active_nodes = nodes.active_key_route_affinity_nodes();
+    auto query_plan_nodes = nodes.query_plan_nodes_for_hash(seed);
     if (active_nodes.empty()) {
         if (query_plan_nodes.empty()) {
-            query_plan_nodes = nodes.GetQueryPlanNodes();
+            query_plan_nodes = nodes.query_plan_nodes();
         }
-        return QueryPlan::WithSortedSeed(std::move(query_plan_nodes), seed);
+        return QueryPlan::with_sorted_seed(std::move(query_plan_nodes), seed);
     }
 
-    active_nodes = SortAndDedupeNodes(std::move(active_nodes));
+    active_nodes = sort_and_dedupe_nodes(std::move(active_nodes));
     auto ordered_nodes = NodesMissingFrom(std::move(query_plan_nodes), active_nodes);
-    AppendMissingNodes(ordered_nodes, DrainPlan(QueryPlan::WithSortedSeed(std::move(active_nodes), seed)));
-    return QueryPlan::FromOrderedNodes(std::move(ordered_nodes));
+    AppendMissingNodes(ordered_nodes, DrainPlan(QueryPlan::with_sorted_seed(std::move(active_nodes), seed)));
+    return QueryPlan::from_ordered_nodes(std::move(ordered_nodes));
 }
 
-std::vector<Url> SelectBatchWritePreferredNodes(const NodesSource& nodes,
+std::vector<Url> select_batch_write_preferred_nodes(const NodesSource& nodes,
                                                 const std::vector<BatchWriteOperation>& operations,
                                                 const PartitionKeyMetadata& metadata) {
     return SelectBatchWritePreferredNodesForCandidates(
         AffinityNodes(nodes, operations, metadata), operations, metadata);
 }
 
-QueryPlan QueryPlanForBatchWrite(const NodesSource& nodes,
+QueryPlan query_plan_for_batch_write(const NodesSource& nodes,
                                  const std::vector<BatchWriteOperation>& operations,
                                  const PartitionKeyMetadata& metadata) {
-    auto active_nodes = nodes.GetActiveKeyRouteAffinityNodes();
+    auto active_nodes = nodes.active_key_route_affinity_nodes();
     auto query_plan_nodes = QueryPlanNodesForHashes(nodes, BatchWriteHashes(operations, metadata));
     if (active_nodes.empty()) {
         if (query_plan_nodes.empty()) {
-            query_plan_nodes = nodes.GetQueryPlanNodes();
+            query_plan_nodes = nodes.query_plan_nodes();
         }
         auto candidate_nodes = std::move(query_plan_nodes);
-        return QueryPlan::WithPreferredNodes(
+        return QueryPlan::with_preferred_nodes(
             candidate_nodes,
             SelectBatchWritePreferredNodesForCandidates(candidate_nodes, operations, metadata));
     }
 
-    active_nodes = SortAndDedupeNodes(std::move(active_nodes));
+    active_nodes = sort_and_dedupe_nodes(std::move(active_nodes));
     auto ordered_nodes = NodesMissingFrom(std::move(query_plan_nodes), active_nodes);
     AppendMissingNodes(ordered_nodes, SelectBatchWritePreferredNodesForCandidates(active_nodes, operations, metadata));
     AppendMissingNodes(ordered_nodes, active_nodes);
-    return QueryPlan::FromOrderedNodes(std::move(ordered_nodes));
+    return QueryPlan::from_ordered_nodes(std::move(ordered_nodes));
 }
 
 } // namespace scylladb::alternator

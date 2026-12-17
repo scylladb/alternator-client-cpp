@@ -20,46 +20,52 @@
 #include <memory>
 #include <vector>
 
-#include <scylladb/alternator/detail/go_random.h>
 #include <scylladb/alternator/uri.h>
 
 namespace scylladb::alternator {
+
+namespace detail {
+class GoRandom;
+} // namespace detail
 
 class NodesSource {
 public:
     virtual ~NodesSource() = default;
 
-    [[nodiscard]] virtual std::vector<Url> GetActiveNodes() const = 0;
+    [[nodiscard]] virtual std::vector<Url> active_nodes() const = 0;
     // Active membership for affinity hashing and batch voting. A source with a
-    // separate affinity domain also supplies GetQueryPlanNodesForHash().
-    [[nodiscard]] virtual std::vector<Url> GetActiveKeyRouteAffinityNodes() const {
-        return GetActiveNodes();
+    // separate affinity domain also supplies query_plan_nodes_for_hash().
+    [[nodiscard]] virtual std::vector<Url> active_key_route_affinity_nodes() const {
+        return active_nodes();
     }
-    [[nodiscard]] virtual std::vector<Url> GetQueryPlanNodes() const {
-        return GetActiveNodes();
+    [[nodiscard]] virtual std::vector<Url> query_plan_nodes() const {
+        return active_nodes();
     }
     // Candidates for this hash, including eligible quarantined affinity nodes.
     // The default preserves existing sources' ordinary query-plan behavior;
     // override it alongside the active-affinity getter for a separate domain.
-    [[nodiscard]] virtual std::vector<Url> GetQueryPlanNodesForHash(std::int64_t hash) const {
+    [[nodiscard]] virtual std::vector<Url> query_plan_nodes_for_hash(std::int64_t hash) const {
         (void)hash;
-        return GetQueryPlanNodes();
+        return query_plan_nodes();
     }
-    [[nodiscard]] virtual std::vector<Url> GetDownNodes() const = 0;
+    [[nodiscard]] virtual std::vector<Url> down_nodes() const = 0;
 };
 
 class QueryPlan {
 public:
     explicit QueryPlan(std::vector<Url> nodes);
+    ~QueryPlan();
+    QueryPlan(QueryPlan&&) noexcept;
+    QueryPlan& operator=(QueryPlan&&) noexcept;
 
-    static QueryPlan WithSeed(std::vector<Url> nodes, std::int64_t seed);
-    static QueryPlan WithSortedSeed(std::vector<Url> nodes, std::int64_t seed);
-    static QueryPlan WithPreferredNode(std::vector<Url> nodes, Url preferred_node);
-    static QueryPlan WithPreferredNodes(std::vector<Url> nodes, std::vector<Url> preferred_nodes);
-    static QueryPlan FromOrderedNodes(std::vector<Url> nodes);
-    static QueryPlan FromNodesSource(const NodesSource& source);
+    static QueryPlan with_seed(std::vector<Url> nodes, std::int64_t seed);
+    static QueryPlan with_sorted_seed(std::vector<Url> nodes, std::int64_t seed);
+    static QueryPlan with_preferred_node(std::vector<Url> nodes, Url preferred_node);
+    static QueryPlan with_preferred_nodes(std::vector<Url> nodes, std::vector<Url> preferred_nodes);
+    static QueryPlan from_ordered_nodes(std::vector<Url> nodes);
+    static QueryPlan from_nodes_source(const NodesSource& source);
 
-    [[nodiscard]] Url Next();
+    [[nodiscard]] Url next();
 
 private:
     QueryPlan(std::vector<Url> nodes,
@@ -68,8 +74,8 @@ private:
               bool sort_nodes,
               std::vector<Url> preferred_nodes);
 
-    [[nodiscard]] Url PickAndRemove(std::vector<Url>& nodes);
-    void Prepare();
+    [[nodiscard]] Url pick_and_remove(std::vector<Url>& nodes);
+    void prepare();
 
     std::vector<Url> nodes_;
     std::int64_t seed_ = 0;
@@ -80,7 +86,7 @@ private:
     std::vector<Url> preferred_nodes_;
 };
 
-Url FirstNodeWithSeed(std::vector<Url> nodes, std::int64_t seed);
-std::vector<Url> SortAndDedupeNodes(std::vector<Url> nodes);
+Url first_node_with_seed(std::vector<Url> nodes, std::int64_t seed);
+std::vector<Url> sort_and_dedupe_nodes(std::vector<Url> nodes);
 
 } // namespace scylladb::alternator

@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 
+#include <scylladb/alternator/detail/zlib_compression.h>
 #include <scylladb/alternator/http_client.h>
+#include <scylladb/alternator/detail/http_client.h>
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -331,16 +333,16 @@ std::string CompressBody(const std::string& body, int window_bits) {
 }
 #endif
 
-class TestContentEncodingDecoder final : public HttpContentEncodingDecoder {
+class TestContentEncodingDecoder final : public ResponseDecoder {
 public:
     explicit TestContentEncodingDecoder(std::vector<std::string> accepted_encodings = {"br"})
         : accepted_encodings_(std::move(accepted_encodings)) {}
 
-    std::vector<std::string> AcceptedResponseEncodings() const override {
+    std::vector<std::string> accepted_encodings() const override {
         return accepted_encodings_;
     }
 
-    std::string Decode(std::string body, const std::string& content_encoding) const override {
+    std::string decode(std::string body, const std::string& content_encoding) const override {
         return content_encoding + ":" + body;
     }
 
@@ -366,10 +368,10 @@ TEST(HttpClient, PerformsPlainHttpGet) {
     LocalHttpServer server;
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes", "dc=dc1"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes", "dc=dc1"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, "[\"node1.local\"]");
@@ -380,36 +382,36 @@ TEST(HttpClient, PerformsPlainHttpGet) {
 TEST(HttpClient, TimesOutWhenPeerDoesNotRespond) {
     LocalHttpServer server("[]", {}, AF_INET, std::chrono::milliseconds{500});
     detail::Config cfg;
-    cfg.http_client_timeout = std::chrono::milliseconds{50};
-    CurlHttpClient client(cfg);
+    cfg.request_timeout = std::chrono::milliseconds{50};
+    auto client = detail::NewCurlHttpClient(cfg);
     const auto start = std::chrono::steady_clock::now();
-    EXPECT_THROW((void)client.Get(Url("http", "127.0.0.1", server.Port())), std::runtime_error);
+    EXPECT_THROW((void)client.get(Url("http", "127.0.0.1", server.Port())), std::runtime_error);
     EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::milliseconds{400});
 }
 
 TEST(HttpClient, VeryLargeTimeoutsDoNotOverflow) {
     LocalHttpServer server;
     detail::Config cfg;
-    cfg.http_client_timeout = std::chrono::milliseconds::max();
+    cfg.request_timeout = std::chrono::milliseconds::max();
     cfg.connect_timeout = std::chrono::milliseconds::max();
-    CurlHttpClient client(cfg);
-    EXPECT_EQ(client.Get(Url("http", "127.0.0.1", server.Port())).status_code, 200);
+    auto client = detail::NewCurlHttpClient(cfg);
+    EXPECT_EQ(client.get(Url("http", "127.0.0.1", server.Port())).status_code, 200);
 }
 
 TEST(HttpClient, PerformsPlainHttpGetOverIPv6Literal) {
     LocalHttpServer server("[\"::1\"]", {}, AF_INET6);
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    CurlHttpClient client(cfg);
-    const auto url = Url("http", "::1", server.Port()).WithPathAndQuery("/localnodes");
+    cfg.scheme = Scheme::Http;
+    auto client = detail::NewCurlHttpClient(cfg);
+    const auto url = Url("http", "::1", server.Port()).with_path_and_query("/localnodes");
 
-    const auto response = client.Get(url);
+    const auto response = client.get(url);
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, "[\"::1\"]");
-    EXPECT_EQ(url.Authority(), "[::1]:" + std::to_string(server.Port()));
-    EXPECT_EQ(url.ToString(), "http://[::1]:" + std::to_string(server.Port()) + "/localnodes");
+    EXPECT_EQ(url.authority(), "[::1]:" + std::to_string(server.Port()));
+    EXPECT_EQ(url.to_string(), "http://[::1]:" + std::to_string(server.Port()) + "/localnodes");
     EXPECT_NE(server.Request().find("Host: [::1]:" + std::to_string(server.Port())), std::string::npos);
 }
 
@@ -420,11 +422,11 @@ TEST(HttpClient, DualStackDnsFallsBackToReachableIPv4) {
     LocalHttpServer server;
 
     detail::Config cfg;
-    cfg.scheme = "http";
+    cfg.scheme = Scheme::Http;
     cfg.connect_timeout = std::chrono::milliseconds(500);
-    CurlHttpClient client(cfg);
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    EXPECT_EQ(client.Get(Url("http", "localhost", server.Port()).WithPathAndQuery("/localnodes")).status_code, 200);
+    EXPECT_EQ(client.get(Url("http", "localhost", server.Port()).with_path_and_query("/localnodes")).status_code, 200);
 }
 
 TEST(HttpClient, DualStackDnsFallsBackToReachableIPv6) {
@@ -434,11 +436,11 @@ TEST(HttpClient, DualStackDnsFallsBackToReachableIPv6) {
     LocalHttpServer server("[\"::1\"]", {}, AF_INET6);
 
     detail::Config cfg;
-    cfg.scheme = "http";
+    cfg.scheme = Scheme::Http;
     cfg.connect_timeout = std::chrono::milliseconds(500);
-    CurlHttpClient client(cfg);
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    EXPECT_EQ(client.Get(Url("http", "localhost", server.Port()).WithPathAndQuery("/localnodes")).status_code, 200);
+    EXPECT_EQ(client.get(Url("http", "localhost", server.Port()).with_path_and_query("/localnodes")).status_code, 200);
 }
 
 TEST(HttpClient, RequestsAndDecodesGzipResponse) {
@@ -447,11 +449,11 @@ TEST(HttpClient, RequestsAndDecodesGzipResponse) {
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({std::make_shared<detail::ZlibContentEncodingDecoder>()});
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, body);
@@ -464,14 +466,14 @@ TEST(HttpClient, RequestsAndDecodesGzipResponse) {
 TEST(HttpClient, ZlibRequestCompressorRoundTripsWithZlibDecoder) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     const std::string body = R"({"TableName":"orders","Limit":10})";
-    const ZlibRequestCompressor compressor(0);
-    const ZlibContentEncodingDecoder decoder({"gzip"});
+    const detail::ZlibRequestCompressor compressor(0);
+    const detail::ZlibContentEncodingDecoder decoder({"gzip"});
     std::istringstream input(body);
     std::ostringstream output;
 
-    EXPECT_EQ(compressor.ContentEncoding(), "gzip");
-    EXPECT_TRUE(compressor.Compress(input, body.size(), output));
-    EXPECT_EQ(decoder.Decode(output.str(), compressor.ContentEncoding()), body);
+    EXPECT_EQ(compressor.content_encoding(), "gzip");
+    EXPECT_TRUE(compressor.compress(input, body.size(), output));
+    EXPECT_EQ(decoder.decode(output.str(), compressor.content_encoding()), body);
 #else
     GTEST_SKIP() << "zlib support is not enabled";
 #endif
@@ -480,11 +482,11 @@ TEST(HttpClient, ZlibRequestCompressorRoundTripsWithZlibDecoder) {
 TEST(HttpClient, ZlibRequestCompressorSkipsBodiesBelowMinimumSize) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     const std::string body = R"({"TableName":"orders"})";
-    const ZlibRequestCompressor compressor(1024);
+    const detail::ZlibRequestCompressor compressor(1024);
     std::istringstream input(body);
     std::ostringstream output;
 
-    EXPECT_FALSE(compressor.Compress(input, body.size(), output));
+    EXPECT_FALSE(compressor.compress(input, body.size(), output));
     EXPECT_EQ(output.str(), "");
 #else
     GTEST_SKIP() << "zlib support is not enabled";
@@ -497,11 +499,11 @@ TEST(HttpClient, CanUseExplicitZlibContentEncodingDecoder) {
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({std::make_shared<detail::ZlibContentEncodingDecoder>()});
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, body);
@@ -517,13 +519,13 @@ TEST(HttpClient, CanAdvertiseZlibContentEncodingSubset) {
     LocalHttpServer server(CompressBody(body, MAX_WBITS + 16), "gzip");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {
-        std::make_shared<ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
-    };
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({
+        std::make_shared<detail::ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
+    });
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, body);
@@ -540,11 +542,11 @@ TEST(HttpClient, RequestsAndDecodesDeflateResponse) {
     LocalHttpServer server(CompressBody(body, MAX_WBITS), "deflate");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({std::make_shared<detail::ZlibContentEncodingDecoder>()});
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, body);
@@ -559,14 +561,14 @@ TEST(HttpClient, CanAdvertiseGzipAndCustomZstdResponseEncodings) {
     LocalHttpServer server("encoded-body", "zstd");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {
-        std::make_shared<ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({
+        std::make_shared<detail::ZlibContentEncodingDecoder>(std::vector<std::string>{"gzip"}),
         std::make_shared<TestContentEncodingDecoder>(std::vector<std::string>{"zstd"}),
-    };
-    CurlHttpClient client(cfg);
+    });
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, "zstd:encoded-body");
@@ -581,12 +583,13 @@ TEST(HttpClient, RejectsUnacceptedResponseEncoding) {
     LocalHttpServer server("encoded", "deflate");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {std::make_shared<TestContentEncodingDecoder>(std::vector<std::string>{"gzip"})};
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom(
+        {std::make_shared<TestContentEncodingDecoder>(std::vector<std::string>{"gzip"})});
+    auto client = detail::NewCurlHttpClient(cfg);
 
     EXPECT_THROW(
-        (void)client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes")),
+        (void)client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes")),
         std::runtime_error);
 }
 
@@ -594,11 +597,11 @@ TEST(HttpClient, UsesCustomContentEncodingDecoder) {
     LocalHttpServer server("encoded-body", "br");
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.content_encoding_decoders = {std::make_shared<TestContentEncodingDecoder>()};
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    cfg.response_compression = ResponseCompression::custom({std::make_shared<TestContentEncodingDecoder>()});
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, "br:encoded-body");
@@ -608,7 +611,7 @@ TEST(HttpClient, UsesCustomContentEncodingDecoder) {
 TEST(HttpClient, RejectsUnsupportedZlibResponseEncoding) {
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
     EXPECT_THROW(
-        ZlibContentEncodingDecoder(std::vector<std::string>{"zstd"}),
+        detail::ZlibContentEncodingDecoder(std::vector<std::string>{"zstd"}),
         std::invalid_argument);
 #else
     GTEST_SKIP() << "zlib support is not enabled";
@@ -619,10 +622,10 @@ TEST(HttpClient, DoesNotAdvertiseResponseCompressionByDefault) {
     LocalHttpServer server;
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    CurlHttpClient client(cfg);
+    cfg.scheme = Scheme::Http;
+    auto client = detail::NewCurlHttpClient(cfg);
 
-    auto response = client.Get(Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes"));
+    auto response = client.get(Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes"));
 
     EXPECT_EQ(response.status_code, 200);
     EXPECT_EQ(response.body, "[\"node1.local\"]");
@@ -634,13 +637,13 @@ TEST(HttpClient, ReusesDiscoveryConnectionByDefaultWithCurl) {
     CountingHttpServer server(2, true);
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.reuse_discovery_connections = true;
-    CurlHttpClient client(cfg);
-    const auto url = Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes");
+    cfg.scheme = Scheme::Http;
+    cfg.discovery.reuse_connections = true;
+    auto client = detail::NewCurlHttpClient(cfg);
+    const auto url = Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes");
 
-    EXPECT_EQ(client.Get(url).status_code, 200);
-    EXPECT_EQ(client.Get(url).status_code, 200);
+    EXPECT_EQ(client.get(url).status_code, 200);
+    EXPECT_EQ(client.get(url).status_code, 200);
     server.Wait();
 
     EXPECT_EQ(server.Requests().size(), 2U);
@@ -655,14 +658,14 @@ TEST(HttpClient, ReusesDiscoveryConnectionAfterRepeatedNonSuccessResponsesWithCu
     CountingHttpServer server(std::vector<int>{500, 503, 200}, true);
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.reuse_discovery_connections = true;
-    CurlHttpClient client(cfg);
-    const auto url = Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes");
+    cfg.scheme = Scheme::Http;
+    cfg.discovery.reuse_connections = true;
+    auto client = detail::NewCurlHttpClient(cfg);
+    const auto url = Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes");
 
-    EXPECT_EQ(client.Get(url).status_code, 500);
-    EXPECT_EQ(client.Get(url).status_code, 503);
-    EXPECT_EQ(client.Get(url).status_code, 200);
+    EXPECT_EQ(client.get(url).status_code, 500);
+    EXPECT_EQ(client.get(url).status_code, 503);
+    EXPECT_EQ(client.get(url).status_code, 200);
     server.Wait();
 
     EXPECT_EQ(server.Requests().size(), 3U);
@@ -677,13 +680,13 @@ TEST(HttpClient, CanDisableDiscoveryConnectionReuseWithCurl) {
     CountingHttpServer server(2, false);
 
     detail::Config cfg;
-    cfg.scheme = "http";
-    cfg.reuse_discovery_connections = false;
-    CurlHttpClient client(cfg);
-    const auto url = Url("http", "127.0.0.1", server.Port()).WithPathAndQuery("/localnodes");
+    cfg.scheme = Scheme::Http;
+    cfg.discovery.reuse_connections = false;
+    auto client = detail::NewCurlHttpClient(cfg);
+    const auto url = Url("http", "127.0.0.1", server.Port()).with_path_and_query("/localnodes");
 
-    EXPECT_EQ(client.Get(url).status_code, 200);
-    EXPECT_EQ(client.Get(url).status_code, 200);
+    EXPECT_EQ(client.get(url).status_code, 200);
+    EXPECT_EQ(client.get(url).status_code, 200);
     server.Wait();
 
     EXPECT_EQ(server.Requests().size(), 2U);

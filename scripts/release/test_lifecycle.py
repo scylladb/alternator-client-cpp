@@ -45,14 +45,14 @@ class VersionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="release-cmake-version-") as temp:
             build = Path(temp) / "build"
             result = subprocess.run(["cmake", "-S", str(ROOT), "-B", str(build),
-                "-DALTERNATOR_CLIENT_CPP_ENABLE_AWS=OFF", "-DALTERNATOR_CLIENT_CPP_BUILD_TESTS=OFF",
-                "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"], capture_output=True, text=True, timeout=60)
+                "-DALTERNATOR_CLIENT_CPP_ENABLE_AWS=OFF", "-DALTERNATOR_CLIENT_CPP_BUILD_TESTS=OFF"],
+                capture_output=True, text=True, timeout=60)
             self.assertEqual(result.returncode, 0, result.stderr)
             full = (ROOT / "VERSION").read_text().strip()
             numeric = full.removesuffix("-SNAPSHOT")
             self.assertIn("CMAKE_PROJECT_VERSION:STATIC=" + numeric, (build / "CMakeCache.txt").read_text())
-            commands = json.loads((build / "compile_commands.json").read_text())
-            self.assertTrue(all(full in row["command"] for row in commands))
+            header = build / "generated/include/scylladb/alternator/version.h"
+            self.assertIn('#define SCYLLADB_ALTERNATOR_CLIENT_CPP_VERSION "' + full + '"', header.read_text())
             self.assertIn('set(PACKAGE_VERSION "' + numeric + '")',
                           (build / "scylladb-alternator-client-cpp-config-version.cmake").read_text())
 

@@ -28,7 +28,7 @@ enum class AttributeValueType {
     Binary,
 };
 
-std::int64_t HashAttributeValue(AttributeValueType type, std::string_view value);
-std::int64_t HashBinaryAttributeValue(const std::vector<std::uint8_t>& value);
+std::int64_t hash_attribute_value(AttributeValueType type, std::string_view value);
+std::int64_t hash_binary_attribute_value(const std::vector<std::uint8_t>& value);
 
 } // namespace scylladb::alternator

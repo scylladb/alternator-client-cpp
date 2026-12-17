@@ -18,7 +18,6 @@
 #include <scylladb/alternator/detail/dynamodb_helper.h>
 
 #include <aws/core/http/HttpClientFactory.h>
-#include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/http/curl/CurlHttpClient.h>
 #include <aws/core/http/standard/StandardHttpRequest.h>
 
@@ -92,24 +91,6 @@ std::map<std::string, std::weak_ptr<detail::DynamoDBHelper>> transports;
 std::atomic<unsigned long long> next_transport{0};
 std::atomic<bool> transport_initialized{false};
 
-// The AWS C++ signer treats an empty provider result as anonymous access.
-// A configured provider means signed access, so reject missing/partial credentials.
-class SigningCredentialsProvider final : public Aws::Auth::AWSCredentialsProvider {
-public:
-    explicit SigningCredentialsProvider(std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider)
-        : provider_(std::move(provider)) {}
-    Aws::Auth::AWSCredentials GetAWSCredentials() override {
-        auto credentials = provider_->GetAWSCredentials();
-        if (credentials.GetAWSAccessKeyId().empty() || credentials.GetAWSSecretKey().empty()) {
-            throw std::runtime_error("credentials_provider returned incomplete signing credentials");
-        }
-        return credentials;
-    }
-
-private:
-    std::shared_ptr<Aws::Auth::AWSCredentialsProvider> provider_;
-};
-
 // Select the owning client's transport at SDK client construction time. The
 // unique synthetic endpoint never leaves the process: endpoint providers resolve
 // real nodes before signing. Unrelated AWS clients retain their platform transport.
@@ -170,35 +151,18 @@ AlternatorClient AlternatorClient::from_conf(AlternatorConfig config) {
     if (!transport_initialized) {
         throw std::logic_error("Initialize AWS with AlternatorClient::sdk_options() before from_conf()");
     }
-    if (config.seed_hosts().empty()) {
-        throw std::invalid_argument("seed_hosts must not be empty");
-    }
-    if (config.requires_auth() && !config.credentials_provider()) {
-        throw std::invalid_argument("require_auth requires a credentials_provider in the C++ client");
-    }
-    if (config.credentials_provider() && config.request_compression().is_enabled()) {
-        throw std::invalid_argument("Signed request compression is unavailable with the AWS C++ transport hooks");
-    }
-    auto settings = config.settings_;
-    if (settings.credentials_provider) {
-        settings.credentials_provider = std::make_shared<SigningCredentialsProvider>(settings.credentials_provider);
-    }
-    settings.preserve_signatures = true;
-    settings.transport_id = settings.scheme + "://client-" + std::to_string(++next_transport) +
-                            ".alternator.invalid:" + std::to_string(settings.port);
-    auto seeds = config.seed_hosts();
-    if (settings.without_discovery) {
-        seeds.resize(1);
-        settings.node_health.disabled = true;
-        settings.key_route_affinity.mode = KeyRouteAffinityType::None;
-    }
-    auto discovery_settings = settings;
-    discovery_settings.http_client_timeout = settings.discovery_timeout;
-    auto helper =
-        std::make_shared<detail::DynamoDBHelper>(std::move(seeds), settings, NewDefaultHttpClient(discovery_settings));
+    const auto& settings = detail::ConfigAccess::settings(config);
+    detail::ClientTransport transport;
+    transport.preserve_signatures = true;
+    transport.retry_strategy = detail::ConfigAccess::new_retry_strategy(config.retry_policy());
+    transport.id = std::string(detail::SchemeName(settings.scheme)) + "://client-" + std::to_string(++next_transport) +
+                   ".alternator.invalid:" + std::to_string(settings.port);
+    const auto transport_id = transport.id;
+    auto helper = std::make_shared<detail::DynamoDBHelper>(config.seed_hosts(), settings,
+                                                           make_default_http_client(config), std::move(transport));
     {
         std::lock_guard<std::mutex> lock(registry_mutex);
-        transports[settings.transport_id] = helper;
+        transports[transport_id] = helper;
     }
     return AlternatorClient(std::move(config), std::move(helper));
 }

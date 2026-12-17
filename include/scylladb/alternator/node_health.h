@@ -20,10 +20,12 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <vector>
 
+#include <scylladb/alternator/node_health_config.h>
 #include <scylladb/alternator/uri.h>
 
 namespace scylladb::alternator {
@@ -40,18 +42,6 @@ enum class NodeHealthState {
     Down,
 };
 
-struct NodeHealthStoreConfig {
-    // Number of consecutive HTTP 5xx observations required to mark a node down.
-    std::uint32_t consecutive_server_error_threshold = 3;
-    // Number of consecutive non-5xx observations required to promote a quarantined node to active.
-    std::uint32_t quarantine_success_threshold = 3;
-    // Background period for probing down nodes with GET /localnodes. Non-positive disables background probing.
-    std::chrono::milliseconds down_node_probe_period{std::chrono::seconds(30)};
-    // Include a quarantined node in normal routing once every N routing attempts. 1 means every attempt.
-    std::uint32_t quarantine_traffic_interval = 10;
-    bool disabled = false;
-};
-
 struct NodeHealthStatus {
     NodeHealthState state = NodeHealthState::Active;
     std::uint32_t consecutive_server_errors = 0;
@@ -63,25 +53,26 @@ class NodeHealthStore {
 public:
     using DownProbe = std::function<NodeHealthObservation(const Url&, const NodeHealthStatus&)>;
 
-    NodeHealthStore(NodeHealthStoreConfig config, std::vector<Url> initial_nodes);
+    // A disabled config tracks nothing: every node stays active.
+    NodeHealthStore(NodeHealthConfig config, std::vector<Url> initial_nodes);
 
-    [[nodiscard]] std::vector<Url> GetActiveNodes() const;
-    [[nodiscard]] std::vector<Url> GetQuarantinedNodes() const;
-    [[nodiscard]] std::vector<Url> GetDownNodes() const;
-    [[nodiscard]] std::optional<NodeHealthStatus> GetNodeStatus(const Url& node) const;
+    [[nodiscard]] std::vector<Url> active_nodes() const;
+    [[nodiscard]] std::vector<Url> quarantined_nodes() const;
+    [[nodiscard]] std::vector<Url> down_nodes() const;
+    [[nodiscard]] std::optional<NodeHealthStatus> node_status(const Url& node) const;
 
-    void AddNode(const Url& node);
-    void RemoveNode(const Url& node);
-    void ReportNodeResult(const Url& node, NodeHealthObservation observation);
+    void add_node(const Url& node);
+    void remove_node(const Url& node);
+    void report_node_result(const Url& node, NodeHealthObservation observation);
     // Reset server errors after discovery contact without advancing routing recovery.
-    void ReportDiscoverySuccess(const Url& node);
-    std::vector<Url> ProbeDownNodes(const DownProbe& probe);
-    std::vector<Url> ProbeDownCandidates(const DownProbe& probe, const std::vector<Url>& candidates);
+    void report_discovery_success(const Url& node);
+    std::vector<Url> probe_down_nodes(const DownProbe& probe);
+    std::vector<Url> probe_down_candidates(const DownProbe& probe, const std::vector<Url>& candidates);
 
 private:
-    [[nodiscard]] std::vector<Url> GetNodesByState(NodeHealthState state) const;
+    [[nodiscard]] std::vector<Url> nodes_by_state(NodeHealthState state) const;
 
-    NodeHealthStoreConfig config_;
+    std::shared_ptr<const detail::NodeHealthConfig> config_;
     mutable std::mutex mutex_;
     std::map<Url, NodeHealthStatus> statuses_;
 };

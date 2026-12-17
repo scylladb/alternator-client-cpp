@@ -15,14 +15,13 @@
  */
 
 #include <scylladb/alternator/http_client.h>
+#include <scylladb/alternator/detail/http_client.h>
 
+#include "curl_tls.h"
 #include "http_compression.h"
 
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL
 #include <curl/curl.h>
-#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
-#include <openssl/ssl.h>
-#endif
 #else
 #include <fcntl.h>
 #include <netdb.h>
@@ -74,37 +73,6 @@ void SetDuration(CURL* curl, CURLoption option, std::chrono::milliseconds value)
     }
 }
 
-bool CurlUsesOpenSslBackend() {
-    const auto* info = curl_version_info(CURLVERSION_NOW);
-    if (info == nullptr || info->ssl_version == nullptr) {
-        return false;
-    }
-    const std::string ssl_version = info->ssl_version;
-    return ssl_version.find("OpenSSL") != std::string::npos ||
-           ssl_version.find("LibreSSL") != std::string::npos ||
-           ssl_version.find("BoringSSL") != std::string::npos;
-}
-
-#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
-CURLcode ConfigureSslContext(CURL*, void* ssl_context, void* userdata) {
-    const auto* config = static_cast<const detail::Config*>(userdata);
-    if (config == nullptr || ssl_context == nullptr) {
-        return CURLE_OK;
-    }
-
-    auto* ctx = static_cast<SSL_CTX*>(ssl_context);
-    if (!config->tls_session_cache_enabled) {
-        SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_OFF);
-        return CURLE_OK;
-    }
-
-    SSL_CTX_set_session_cache_mode(ctx, SSL_SESS_CACHE_CLIENT);
-    SSL_CTX_sess_set_cache_size(ctx, static_cast<long>(config->tls_session_cache_size));
-    SSL_CTX_set_timeout(ctx, static_cast<long>(config->tls_session_timeout.count()));
-    return CURLE_OK;
-}
-#endif
-
 void ConfigureCurlForGet(
     CURL* curl,
     const Url& url,
@@ -113,7 +81,7 @@ void ConfigureCurlForGet(
     std::string& response_headers) {
     curl_easy_reset(curl);
 
-    const auto url_string = url.ToString();
+    const auto url_string = url.to_string();
     curl_easy_setopt(curl, CURLOPT_URL, url_string.c_str());
     curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
@@ -122,38 +90,25 @@ void ConfigureCurlForGet(
     curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, &WriteHeader);
     curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response_headers);
     curl_easy_setopt(curl, CURLOPT_TCP_KEEPALIVE, 1L);
-    curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, config.tls_session_cache_enabled ? 1L : 0L);
     curl_easy_setopt(curl, CURLOPT_MAXCONNECTS, static_cast<long>(config.max_connections));
-    curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, config.reuse_discovery_connections ? 0L : 1L);
-    curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, config.reuse_discovery_connections ? 0L : 1L);
+    curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, config.discovery.reuse_connections ? 0L : 1L);
+    curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, config.discovery.reuse_connections ? 0L : 1L);
 
-    SetDuration(curl, CURLOPT_TIMEOUT_MS, config.http_client_timeout);
+    SetDuration(curl, CURLOPT_TIMEOUT_MS, config.request_timeout.value_or(std::chrono::milliseconds::zero()));
     SetDuration(curl, CURLOPT_CONNECTTIMEOUT_MS, config.connect_timeout);
 
     if (!config.user_agent.empty()) {
         curl_easy_setopt(curl, CURLOPT_USERAGENT, config.user_agent.c_str());
     }
 
-    if (!config.verify_ssl) {
+    if (!config.tls.trust.verifies_peer()) {
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
         curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
     }
-    if (!config.ca_file.empty()) {
-        curl_easy_setopt(curl, CURLOPT_CAINFO, config.ca_file.c_str());
+    if (!config.tls.trust.ca_file().empty()) {
+        curl_easy_setopt(curl, CURLOPT_CAINFO, config.tls.trust.ca_file().c_str());
     }
-    if (!config.client_certificate_file.empty()) {
-        curl_easy_setopt(curl, CURLOPT_SSLCERT, config.client_certificate_file.c_str());
-    }
-    if (!config.client_private_key_file.empty()) {
-        curl_easy_setopt(curl, CURLOPT_SSLKEY, config.client_private_key_file.c_str());
-    }
-
-#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
-    if (CurlUsesOpenSslBackend()) {
-        curl_easy_setopt(curl, CURLOPT_SSL_CTX_FUNCTION, &ConfigureSslContext);
-        curl_easy_setopt(curl, CURLOPT_SSL_CTX_DATA, &config);
-    }
-#endif
+    detail::ApplyClientTlsOptions(curl, config);
 }
 
 HttpResponse PerformCurlGet(CURL* curl, const Url& url, const detail::Config& config) {
@@ -164,8 +119,8 @@ HttpResponse PerformCurlGet(CURL* curl, const Url& url, const detail::Config& co
     curl_slist* headers = nullptr;
     headers = curl_slist_append(
         headers,
-        config.reuse_discovery_connections ? "Connection: keep-alive" : "Connection: close");
-    const auto accept_encoding_value = detail::BuildAcceptEncodingValue(config.content_encoding_decoders);
+        config.discovery.reuse_connections ? "Connection: keep-alive" : "Connection: close");
+    const auto accept_encoding_value = detail::BuildAcceptEncodingValue(detail::ConfigAccess::decoders(config.response_compression));
     if (!accept_encoding_value.empty()) {
         const auto accept_encoding = "Accept-Encoding: " + accept_encoding_value;
         headers = curl_slist_append(headers, accept_encoding.c_str());
@@ -186,14 +141,14 @@ HttpResponse PerformCurlGet(CURL* curl, const Url& url, const detail::Config& co
     body = detail::DecodeHttpResponseBody(
         std::move(body),
         detail::FindHttpHeaderValue(response_headers, "content-encoding"),
-        config.content_encoding_decoders);
+        detail::ConfigAccess::decoders(config.response_compression));
     return HttpResponse{status_code, std::move(body)};
 }
 
 } // namespace
 
 CurlHttpClient::CurlHttpClient(detail::Config config)
-    : config_(std::move(config)) {
+    : config_(std::make_unique<const detail::Config>(std::move(config))) {
     EnsureCurlInitialized();
 }
 
@@ -205,10 +160,10 @@ CurlHttpClient::~CurlHttpClient() {
     }
 }
 
-HttpResponse CurlHttpClient::Get(const Url& url) const {
+HttpResponse CurlHttpClient::get(const Url& url) const {
     EnsureCurlInitialized();
 
-    if (config_.reuse_discovery_connections) {
+    if (config_->discovery.reuse_connections) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (reusable_handle_ == nullptr) {
             reusable_handle_ = curl_easy_init();
@@ -216,7 +171,7 @@ HttpResponse CurlHttpClient::Get(const Url& url) const {
                 throw std::runtime_error("curl_easy_init failed");
             }
         }
-        return PerformCurlGet(static_cast<CURL*>(reusable_handle_), url, config_);
+        return PerformCurlGet(static_cast<CURL*>(reusable_handle_), url, *config_);
     }
 
     CURL* raw = curl_easy_init();
@@ -224,7 +179,7 @@ HttpResponse CurlHttpClient::Get(const Url& url) const {
         throw std::runtime_error("curl_easy_init failed");
     }
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(raw, &curl_easy_cleanup);
-    return PerformCurlGet(curl.get(), url, config_);
+    return PerformCurlGet(curl.get(), url, *config_);
 }
 
 #else
@@ -376,7 +331,7 @@ FdGuard ConnectTcp(const Url& url, Deadline request_deadline, std::chrono::milli
 
 HttpResponse ParseHttpResponse(
     const std::string& raw,
-    const std::vector<std::shared_ptr<HttpContentEncodingDecoder>>& content_encoding_decoders) {
+    const std::vector<std::shared_ptr<const ResponseDecoder>>& content_encoding_decoders) {
     const auto header_end = raw.find("\r\n\r\n");
     if (header_end == std::string::npos) {
         throw std::runtime_error("invalid HTTP response");
@@ -407,11 +362,11 @@ HttpResponse ParseHttpResponse(
 } // namespace
 
 CurlHttpClient::CurlHttpClient(detail::Config config)
-    : config_(std::move(config)) {}
+    : config_(std::make_unique<const detail::Config>(std::move(config))) {}
 
 CurlHttpClient::~CurlHttpClient() = default;
 
-HttpResponse CurlHttpClient::Get(const Url& url) const {
+HttpResponse CurlHttpClient::get(const Url& url) const {
     if (url.scheme != "http") {
         throw std::runtime_error("alternator_client_cpp was built without libcurl support; https is unavailable");
     }
@@ -420,29 +375,39 @@ HttpResponse CurlHttpClient::Get(const Url& url) const {
     const auto target = url.query.empty() ? path : path + "?" + url.query;
     std::ostringstream request;
     request << "GET " << target << " HTTP/1.1\r\n"
-            << "Host: " << url.Authority() << "\r\n"
+            << "Host: " << url.authority() << "\r\n"
             << "Connection: close\r\n";
-    const auto accept_encoding_value = detail::BuildAcceptEncodingValue(config_.content_encoding_decoders);
+    const auto accept_encoding_value = detail::BuildAcceptEncodingValue(detail::ConfigAccess::decoders(config_->response_compression));
     if (!accept_encoding_value.empty()) {
         request << "Accept-Encoding: " << accept_encoding_value << "\r\n";
     }
-    if (!config_.user_agent.empty()) {
-        request << "User-Agent: " << config_.user_agent << "\r\n";
+    if (!config_->user_agent.empty()) {
+        request << "User-Agent: " << config_->user_agent << "\r\n";
     }
     request << "\r\n";
 
-    const auto deadline = DeadlineAfter(config_.http_client_timeout);
-    auto fd = ConnectTcp(url, deadline, config_.connect_timeout);
+    const auto deadline = DeadlineAfter(config_->request_timeout.value_or(std::chrono::milliseconds::zero()));
+    auto fd = ConnectTcp(url, deadline, config_->connect_timeout);
     SendAll(fd.get(), request.str(), deadline);
     return ParseHttpResponse(
         ReadAll(fd.get(), deadline),
-        config_.content_encoding_decoders);
+        detail::ConfigAccess::decoders(config_->response_compression));
 }
 
 #endif
 
-std::shared_ptr<HttpClient> NewDefaultHttpClient(const detail::Config& config) {
+CurlHttpClient::CurlHttpClient(const AlternatorConfig& config) : CurlHttpClient(detail::ConfigAccess::discovery_settings(config)) {}
+
+std::shared_ptr<HttpClient> make_default_http_client(const AlternatorConfig& config) {
     return std::make_shared<CurlHttpClient>(config);
+}
+
+CurlHttpClient detail::HttpClientAccess::NewCurl(Config config) {
+    return CurlHttpClient(std::move(config));
+}
+
+std::shared_ptr<HttpClient> detail::HttpClientAccess::NewDefault(const Config& config) {
+    return std::shared_ptr<CurlHttpClient>(new CurlHttpClient(config));
 }
 
 } // namespace scylladb::alternator

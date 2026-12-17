@@ -32,12 +32,12 @@ std::int64_t HashPrefixed(std::uint8_t prefix, std::string_view value) {
     data.reserve(value.size() + 1);
     data.push_back(prefix);
     data.insert(data.end(), value.begin(), value.end());
-    return Murmur3H1(data);
+    return murmur3_h1(data);
 }
 
 } // namespace
 
-std::int64_t HashAttributeValue(AttributeValueType type, std::string_view value) {
+std::int64_t hash_attribute_value(AttributeValueType type, std::string_view value) {
     switch (type) {
     case AttributeValueType::String:
         return HashPrefixed(type_prefix_s, value);
@@ -49,12 +49,12 @@ std::int64_t HashAttributeValue(AttributeValueType type, std::string_view value)
     throw std::invalid_argument("unsupported attribute value type");
 }
 
-std::int64_t HashBinaryAttributeValue(const std::vector<std::uint8_t>& value) {
+std::int64_t hash_binary_attribute_value(const std::vector<std::uint8_t>& value) {
     std::vector<std::uint8_t> data;
     data.reserve(value.size() + 1);
     data.push_back(type_prefix_b);
     data.insert(data.end(), value.begin(), value.end());
-    return Murmur3H1(data);
+    return murmur3_h1(data);
 }
 
 } // namespace scylladb::alternator

@@ -14,8 +14,11 @@
  * limitations under the License.
  */
 
+#include <scylladb/alternator/detail/zlib_compression.h>
 #include <scylladb/alternator/http_client.h>
+#include <scylladb/alternator/detail/http_client.h>
 #include <scylladb/alternator/live_nodes.h>
+#include <scylladb/alternator/detail/live_nodes.h>
 
 #include <arpa/inet.h>
 #include <gtest/gtest.h>
@@ -154,18 +157,18 @@ private:
 detail::Config IntegrationConfig(std::uint16_t port) {
     detail::Config cfg;
     cfg.port = port;
-    cfg.nodes_list_update_period = std::chrono::milliseconds{0};
-    cfg.idle_nodes_list_update_period = std::chrono::milliseconds{0};
+    cfg.discovery.active_interval = std::chrono::milliseconds{0};
+    cfg.discovery.idle_interval = std::chrono::milliseconds{0};
     cfg.node_health.disabled = true;
     return cfg;
 }
 
 std::string FetchIntegrationLocalNodesBody() {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    auto client = NewDefaultHttpClient(cfg);
-    auto url = Url::FromHostPort("http", IntegrationNodes()[0], IntegrationHttpPort())
-        .WithPathAndQuery("/localnodes");
-    auto response = client->Get(url);
+    auto client = detail::make_default_http_client(cfg);
+    auto url = Url::from_host_port("http", IntegrationNodes()[0], IntegrationHttpPort())
+        .with_path_and_query("/localnodes");
+    auto response = client->get(url);
     if (response.status_code != 200) {
         throw std::runtime_error("integration /localnodes returned HTTP " + std::to_string(response.status_code));
     }
@@ -187,11 +190,11 @@ TEST(AlternatorLiveNodesIntegration, RoutingFallbackLearnsNodes) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewDCScope("wrongDC", detail::NewDCScope("datacenter1"));
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
-    EXPECT_NO_THROW(nodes.UpdateLiveNodes());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_NO_THROW(nodes.check_if_rack_and_datacenter_set_correctly());
+    EXPECT_NO_THROW(nodes.update_live_nodes());
 
-    const auto discovered = Hosts(nodes.GetNodes());
+    const auto discovered = Hosts(nodes.live_nodes());
     ASSERT_FALSE(discovered.empty());
     EXPECT_NE(discovered, IntegrationNodes());
 }
@@ -203,11 +206,11 @@ TEST(AlternatorLiveNodesIntegration, CompressedHttpDiscoveryWorks) {
 #endif
 
     auto cfg = IntegrationConfig(IntegrationHttpPort());
-    cfg.content_encoding_decoders = {std::make_shared<ZlibContentEncodingDecoder>()};
+    cfg.response_compression = ResponseCompression::custom({std::make_shared<detail::ZlibContentEncodingDecoder>()});
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_NO_THROW(nodes.UpdateLiveNodes());
-    EXPECT_FALSE(nodes.GetNodes().empty());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_NO_THROW(nodes.update_live_nodes());
+    EXPECT_FALSE(nodes.live_nodes().empty());
 }
 
 TEST(AlternatorLiveNodesIntegration, DnsEntrypointDiscoversLiveClusterNodes) {
@@ -216,14 +219,14 @@ TEST(AlternatorLiveNodesIntegration, DnsEntrypointDiscoversLiveClusterNodes) {
     LocalDnsEntrypointServer server(FetchIntegrationLocalNodesBody());
     auto cfg = IntegrationConfig(server.Port());
 
-    AlternatorLiveNodes nodes({"localhost"}, cfg);
-    EXPECT_NO_THROW(nodes.UpdateLiveNodes());
+    auto nodes = detail::NewLiveNodes({"localhost"}, cfg);
+    EXPECT_NO_THROW(nodes.update_live_nodes());
     server.Wait();
 
     EXPECT_NE(server.Request().find("GET /localnodes HTTP/1.1"), std::string::npos);
     EXPECT_TRUE(server.Request().find("Host: localhost:") != std::string::npos ||
         server.Request().find("host: localhost:") != std::string::npos);
-    EXPECT_FALSE(nodes.GetNodes().empty());
+    EXPECT_FALSE(nodes.live_nodes().empty());
 }
 
 TEST(AlternatorLiveNodesIntegration, RejectsWrongDatacenter) {
@@ -232,8 +235,8 @@ TEST(AlternatorLiveNodesIntegration, RejectsWrongDatacenter) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewDCScope("wrongDC");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly(), std::runtime_error);
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_THROW(nodes.check_if_rack_and_datacenter_set_correctly(), std::runtime_error);
 }
 
 TEST(AlternatorLiveNodesIntegration, AcceptsCorrectDatacenter) {
@@ -242,8 +245,8 @@ TEST(AlternatorLiveNodesIntegration, AcceptsCorrectDatacenter) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewDCScope("datacenter1");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_NO_THROW(nodes.check_if_rack_and_datacenter_set_correctly());
 }
 
 TEST(AlternatorLiveNodesIntegration, RejectsWrongRack) {
@@ -252,8 +255,8 @@ TEST(AlternatorLiveNodesIntegration, RejectsWrongRack) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewRackScope("datacenter1", "wrongRack");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly(), std::runtime_error);
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_THROW(nodes.check_if_rack_and_datacenter_set_correctly(), std::runtime_error);
 }
 
 TEST(AlternatorLiveNodesIntegration, AcceptsCorrectRack) {
@@ -262,8 +265,8 @@ TEST(AlternatorLiveNodesIntegration, AcceptsCorrectRack) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewRackScope("datacenter1", "rack1");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_NO_THROW(nodes.CheckIfRackAndDatacenterSetCorrectly());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_NO_THROW(nodes.check_if_rack_and_datacenter_set_correctly());
 }
 
 TEST(AlternatorLiveNodesIntegration, DetectsRackDatacenterFeatureSupport) {
@@ -272,19 +275,19 @@ TEST(AlternatorLiveNodesIntegration, DetectsRackDatacenterFeatureSupport) {
     auto cfg = IntegrationConfig(IntegrationHttpPort());
     cfg.routing_scope = detail::NewDCScope("datacenter1");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_TRUE(nodes.CheckIfRackDatacenterFeatureIsSupported());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_TRUE(nodes.check_if_rack_datacenter_feature_is_supported());
 }
 
 TEST(AlternatorLiveNodesIntegration, HttpsDiscoveryWorksWhenCertificateVerificationIsDisabled) {
     REQUIRE_INTEGRATION();
 
     auto cfg = IntegrationConfig(IntegrationHttpsPort());
-    cfg.scheme = "https";
-    cfg.verify_ssl = false;
+    cfg.scheme = Scheme::Https;
+    cfg.tls.trust = TlsTrust::insecure();
     cfg.routing_scope = detail::NewDCScope("datacenter1");
 
-    AlternatorLiveNodes nodes(IntegrationNodes(), cfg);
-    EXPECT_NO_THROW(nodes.UpdateLiveNodes());
-    EXPECT_FALSE(nodes.GetNodes().empty());
+    auto nodes = detail::NewLiveNodes(IntegrationNodes(), cfg);
+    EXPECT_NO_THROW(nodes.update_live_nodes());
+    EXPECT_FALSE(nodes.live_nodes().empty());
 }
