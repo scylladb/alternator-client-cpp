@@ -1,6 +1,6 @@
 # Release notes
 
-The Release workflow generates GitHub notes with the existing breaking-change,
+The Release publication workflow generates GitHub notes with the existing breaking-change,
 feature, documentation, bug-fix and other-change categories. Only the managed
 `omit-from-release-notes` label excludes a PR. Generic `cicd` labels and author
 identity never exclude changes.

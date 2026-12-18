@@ -12,8 +12,6 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from contextlib import redirect_stderr
-from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -33,8 +31,7 @@ ROOT = Path(os.environ.get("RELEASE_LAUNCH_ROOT", Path(__file__).resolve().paren
 
 
 class VersionTests(unittest.TestCase):
-    def test_stable_versions_and_next_patch(self):
-        self.assertEqual(lifecycle.next_version("2.3.99"), "2.3.100-SNAPSHOT")
+    def test_stable_versions(self):
         for value in ("", "01.2.3", "1.2", "v1.2.3", "1.2.3-rc.1", "1.2.3-SNAPSHOT",
                       "1.2.3\n", "1.2.3;exit", "$(false)", None):
             with self.subTest(value=value), self.assertRaises(lifecycle.ReleaseError):
@@ -70,15 +67,6 @@ class VersionTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
-    def test_blocker_stops_before_push_or_release_creation(self):
-        with patch.object(lifecycle, "verify_recovery", return_value={}), \
-                patch.object(lifecycle, "available"), \
-                patch.object(lifecycle.check_blockers, "check", return_value=1), \
-                patch.object(lifecycle, "git") as git, patch.object(lifecycle, "command") as command:
-            with self.assertRaisesRegex(lifecycle.ReleaseError, "Open release blockers"):
-                lifecycle.publish("recovery", "owner/repo")
-            git.assert_not_called()
-            command.assert_not_called()
 
     def test_paginated_release_lookup_includes_later_drafts(self):
         pages = [[{"tag_name": "v0.0.1"}], [{"tag_name": "v1.2.3", "draft": True}]]
@@ -92,22 +80,6 @@ class ApiTests(unittest.TestCase):
 
 
 class CommandTests(unittest.TestCase):
-    def test_cli_rejects_missing_stage_inputs_before_starting_commands(self):
-        cases = [
-            ["plan", "--plan", "plan.json"],
-            ["plan", "--baseline", "0" * 40],
-            ["materialize"], ["recheck"],
-            ["prepare", "--plan", "plan.json"],
-            ["prepare", "--output", "recovery"],
-            ["verify"], ["publish"],
-        ]
-        for args in cases:
-            with self.subTest(args=args), patch.object(sys, "argv", ["lifecycle.py", *args]), \
-                    patch.object(lifecycle, "command") as command, redirect_stderr(StringIO()):
-                with self.assertRaises(SystemExit) as error:
-                    lifecycle.main()
-                self.assertEqual(error.exception.code, 2)
-                command.assert_not_called()
 
     def test_failures_name_safe_operations_without_command_values(self):
         secret = "credential-bearing-value"
@@ -126,16 +98,6 @@ class CommandTests(unittest.TestCase):
                     lifecycle.command(["gh", "api", secret], operation="GitHub asset upload")
                 self.assertIn("GitHub asset upload " + expected, str(error.exception))
                 self.assertNotIn(secret, str(error.exception))
-
-    def test_unexpected_cli_error_names_operation_and_type_without_values(self):
-        stderr = StringIO()
-        with patch.object(sys, "argv", ["lifecycle.py", "publish", "--output", "recovery"]), \
-                patch.object(lifecycle, "publish", side_effect=RuntimeError("credential-bearing-value")), \
-                redirect_stderr(stderr):
-            self.assertEqual(lifecycle.main(), 1)
-        self.assertIn("publish failed (RuntimeError)", stderr.getvalue())
-        self.assertNotIn("credential-bearing-value", stderr.getvalue())
-
 
 
 @unittest.skipUnless(shutil.which("gpg") and shutil.which("git"), "GnuPG and Git required")
@@ -157,7 +119,10 @@ class LifecycleTests(unittest.TestCase):
         os.environ["GITHUB_REPOSITORY"] = "owner/repo"
         os.environ["GITHUB_RUN_ID"] = "42"
         os.environ["GITHUB_RUN_ATTEMPT"] = "1"
-        return lifecycle.plan_release(value.removesuffix("-SNAPSHOT"))
+        baseline = lifecycle.oid("HEAD")
+        numeric = value.removesuffix("-SNAPSHOT")
+        return {"baseline": baseline, "version": numeric, "tag": "v" + numeric,
+                "tree": lifecycle.version_tree(baseline, numeric)}
 
     def remote(self, directory, baseline):
         remote = directory / "remote.git"
@@ -174,44 +139,6 @@ class LifecycleTests(unittest.TestCase):
             lifecycle.record_evidence(plan, candidate, evidence)
         return candidate, evidence
 
-    def prepared(self, directory):
-        plan = self.source()
-        self.remote(directory, plan["baseline"])
-        output = directory / "recovery"
-        candidate, evidence = self.candidate(directory, plan)
-        with self.session():
-            identity = lifecycle.prepare(plan, output, candidate, evidence)
-        return identity, output
-
-    def test_defaults_override_and_input_boundaries(self):
-        with self.repository():
-            plan = self.source("1.2.9-SNAPSHOT")
-            self.assertEqual(plan["version"], "1.2.9")
-            self.assertEqual(lifecycle.plan_release("1.2.10")["version"], "1.2.10")
-            self.assertEqual(lifecycle.plan_release("v1.2.10")["version"], "1.2.10")
-            self.assertEqual(lifecycle.plan_release("2.0.0")["version"], "2.0.0")
-            for value in ("1.2.8", "1.2.9-rc.1", "1.2.09"):
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.plan_release(value)
-            with patch.dict(os.environ, {"GITHUB_REF": "refs/tags/v1.2.9"}):
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.plan_release()
-            with patch.dict(os.environ, {"GITHUB_REF": ""}):
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.plan_release()
-            lifecycle.git("-c", "tag.gpgSign=false", "tag", "v1.2.9")
-            self.assertEqual(lifecycle.plan_release()["version"], "1.2.10")
-            with self.assertRaises(lifecycle.ReleaseError):
-                lifecycle.plan_release("v1.2.9")
-
-    def test_empty_version_increments_highest_stable_root_tag(self):
-        with self.repository():
-            self.source("1.2.9-SNAPSHOT")
-            for tag in ("v1.2.8", "v1.2.7", "v1.3.0-rc.1", "module/v9.0.0"):
-                lifecycle.git("-c", "tag.gpgSign=false", "tag", tag)
-            self.assertEqual(lifecycle.plan_release()["version"], "1.2.9")
-            lifecycle.git("-c", "tag.gpgSign=false", "tag", "v1.3.0")
-            self.assertEqual(lifecycle.plan_release()["version"], "1.3.1")
 
     def test_unsigned_preview_packages_validated_tree_without_git_or_remote_changes(self):
         with self.repository() as directory:
@@ -271,11 +198,8 @@ class LifecycleTests(unittest.TestCase):
                 else:
                     record["workflow"]["run_id" if change == "run" else "attempt"] = "99"
                 evidence.write_text(json.dumps(record))
-                with self.subTest(change=change), patch.object(lifecycle, "available"), \
-                        patch.object(signing, "signing_session") as session:
-                    with self.assertRaises(lifecycle.ReleaseError):
-                        lifecycle.prepare_signed(plan, directory / "recovery", "owner/repo", candidate, evidence)
-                    session.assert_not_called()
+                with self.subTest(change=change), self.assertRaises(lifecycle.ReleaseError):
+                    lifecycle.verify_evidence(plan, candidate, evidence, current_run=True)
 
     def test_validation_tests_extracted_archives_and_records_only_complete_success(self):
         with self.repository() as directory:
@@ -305,224 +229,6 @@ class LifecycleTests(unittest.TestCase):
                             self.assertTrue(any(mandatory in cmd for cmd in flattened), mandatory)
                 self.assertIn("scylla-stop", commands[-1])
 
-    def test_initial_release_requires_explicit_version_until_stable_tag_exists(self):
-        with self.repository():
-            self.assertEqual(self.source("4.5.6")["version"], "4.5.6")
-            with self.assertRaisesRegex(lifecycle.ReleaseError, "no stable root version tag"):
-                lifecycle.plan_release()
-            self.assertEqual(lifecycle.plan_release("v4.5.6")["version"], "4.5.6")
-
-    def test_signed_preparation_exact_history_and_six_assets(self):
-        with self.repository() as directory:
-            identity, output = self.prepared(directory)
-            self.assertEqual(lifecycle.verify_recovery(output), identity)
-            for archive in (directory / "candidate").glob("alternator-client-cpp-*"):
-                self.assertEqual(archive.read_bytes(), (output / "assets" / archive.name).read_bytes())
-            self.assertEqual(lifecycle.oid("HEAD"), identity["baseline"])
-            self.assertEqual(lifecycle.git("show", identity["release"] + ":VERSION"), b"0.1.0\n")
-            self.assertEqual(lifecycle.git("show", identity["development"] + ":VERSION"), b"0.1.1-SNAPSHOT\n")
-            self.assertEqual({p.name for p in (output / "assets").iterdir()}, lifecycle.asset_names("0.1.0"))
-            self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": identity["baseline"]})
-            self.assertFalse(list(directory.glob("release-signing-*")))
-            for path in output.rglob("*"):
-                if path.is_file():
-                    self.assertNotIn(self.password.encode(), path.read_bytes())
-                    self.assertNotIn(b"BEGIN PGP PRIVATE KEY", path.read_bytes())
-            with self.session(), self.assertRaises(lifecycle.ReleaseError):
-                lifecycle.prepare({k: identity[k] for k in ("baseline", "version", "tag", "tree")}, directory / "retry",
-                                  directory / "candidate", directory / "evidence.json")
-
-    def test_recovery_bundle_import_preserves_exact_objects(self):
-        with self.repository() as directory:
-            identity, output = self.prepared(directory)
-            recovered = directory / "recovered"
-            lifecycle.git("clone", str(output / "history.bundle"), str(recovered))
-            original = Path.cwd()
-            try:
-                os.chdir(recovered)
-                lifecycle.verify_recovery(output)
-                self.assertEqual(lifecycle.oid("refs/tags/" + identity["tag"]), identity["tag_object"])
-            finally:
-                os.chdir(original)
-
-    def test_cli_preparation_uses_real_isolated_session_and_leaves_remote_unchanged(self):
-        with self.repository() as directory:
-            for source in (ROOT / "scripts/release").glob("*.py"):
-                target = Path("scripts/release") / source.name
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(source, target)
-            helper = Path("scripts/release/signing.py")
-            helper.write_text(helper.read_text().replace(test_signing.REPOSITORY_PRIMARY, self.primary)
-                              .replace(test_signing.REPOSITORY_SIGNING, self.subkey))
-            shutil.copyfile(self.public, "scripts/release/publisher.asc")
-            plan = self.source()
-            self.remote(directory, plan["baseline"])
-            binaries = directory / "bin"
-            binaries.mkdir()
-            gh = binaries / "gh"
-            gh.write_text("#!/bin/sh\ncase \"$*\" in *releases?per_page=100*|*issues?state=open*) printf '[[]]';; *) exit 99;; esac\n")
-            gh.chmod(0o700)
-            plan_path = directory / "plan.json"
-            output = directory / "recovery"
-            env = {**os.environ, "PATH": str(binaries) + os.pathsep + os.environ["PATH"]}
-            signing.run(["python3", "scripts/release/lifecycle.py", "plan", "--baseline", plan["baseline"],
-                         "--version", "1.2.3", "--plan", str(plan_path)], env=env)
-            candidate, evidence = self.candidate(directory, lifecycle.read_plan(plan_path))
-            signing.run(["python3", "scripts/release/guard.py", "run", "python3", "scripts/release/lifecycle.py",
-                         "prepare", "--plan", str(plan_path), "--output", str(output),
-                         "--candidate", str(candidate), "--evidence", str(evidence)], env=env)
-            signing.run(["python3", "scripts/release/lifecycle.py", "verify", "--output", str(output)], env=env)
-            self.assertEqual(lifecycle.verify_recovery(output)["version"], "1.2.3")
-            self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": plan["baseline"]})
-            self.assertFalse(list(directory.glob("release-signing-*")))
-
-    def test_advancing_main_existing_tags_and_drafts_fail_closed(self):
-        with self.repository() as directory:
-            plan = self.source()
-            remote = self.remote(directory, plan["baseline"])
-            with patch.object(lifecycle, "releases", return_value=[]):
-                lifecycle.available(plan, "owner/repo")
-            with patch.object(lifecycle, "releases", return_value=[{"tag_name": plan["tag"], "draft": True}]):
-                with self.assertRaisesRegex(lifecycle.ReleaseError, "draft"):
-                    lifecycle.available(plan, "owner/repo")
-            with patch.object(lifecycle, "releases", side_effect=RuntimeError("API failed")):
-                with self.assertRaises(RuntimeError):
-                    lifecycle.available(plan, "owner/repo")
-            lifecycle.git("--git-dir=" + str(remote), "update-ref", "refs/tags/" + plan["tag"], plan["baseline"])
-            with self.assertRaisesRegex(lifecycle.ReleaseError, "tag already exists"):
-                lifecycle.available(plan, "owner/repo")
-            lifecycle.git("--git-dir=" + str(remote), "update-ref", "-d", "refs/tags/" + plan["tag"])
-            changed = lifecycle.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid",
-                                    "commit-tree", plan["tree"], "-p", plan["baseline"], "-m", "Advanced").decode().strip()
-            lifecycle.git("push", "origin", changed + ":refs/heads/main")
-            with self.assertRaisesRegex(lifecycle.ReleaseError, "main advanced"):
-                lifecycle.available(plan, "owner/repo")
-
-    def test_unexpected_tree_parent_or_signature_is_rejected(self):
-        with self.repository() as directory:
-            identity, _ = self.prepared(directory)
-            with self.session():
-                bad_tree = lifecycle.version_tree(identity["release"], "9.9.9")
-                bad = lifecycle.git("commit-tree", "-S", bad_tree, "-p", identity["release"], "-m", "Wrong version").decode().strip()
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.verify_history({**identity, "development": bad})
-                tree = lifecycle.oid(identity["development"] + "^{tree}")
-                bad = lifecycle.git("commit-tree", "-S", tree, "-p", identity["baseline"], "-m", "Wrong parent").decode().strip()
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.verify_history({**identity, "development": bad})
-                unsigned = lifecycle.git("commit-tree", tree, "-p", identity["release"], "-m", "Unsigned").decode().strip()
-                with self.assertRaises(signing.SigningError):
-                    lifecycle.verify_history({**identity, "development": unsigned})
-
-    def test_signed_extra_source_change_is_rejected_in_coherent_history(self):
-        with self.repository() as directory:
-            identity, _ = self.prepared(directory)
-            with self.session():
-                # Keep the correct release VERSION and change only another source file.
-                env = {**os.environ, "GIT_INDEX_FILE": str(directory / "extra-source-index")}
-                lifecycle.git("read-tree", identity["release"], env=env)
-                blob = lifecycle.git("hash-object", "-w", "--stdin", data=b"unexpected change\n").decode().strip()
-                lifecycle.git("update-index", "--cacheinfo", "100644", blob, "README.md", env=env)
-                tree = lifecycle.git("write-tree", env=env).decode().strip()
-                release = lifecycle.git("commit-tree", "-S", tree, "-p", identity["baseline"],
-                                        "-m", "Extra source").decode().strip()
-                development = lifecycle.git("commit-tree", "-S",
-                    lifecycle.version_tree(release, lifecycle.next_version(identity["version"])),
-                    "-p", release, "-m", "Begin development").decode().strip()
-                lifecycle.git("tag", "-f", "-s", "-m", "Release", identity["tag"], release)
-                changed = {**identity, "release": release, "development": development,
-                           "tag_object": lifecycle.oid("refs/tags/" + identity["tag"])}
-                with self.assertRaisesRegex(lifecycle.ReleaseError, "changes files beyond VERSION"):
-                    lifecycle.verify_history(changed)
-
-    def test_asset_and_manifest_tampering_are_rejected(self):
-        with self.repository() as directory:
-            _, output = self.prepared(directory)
-            manifest = output / "manifest.json"
-            original = manifest.read_bytes()
-            manifest.write_bytes(original + b" ")
-            with self.assertRaises(signing.SigningError):
-                lifecycle.verify_recovery(output)
-            manifest.write_bytes(original)
-            archive = next((output / "assets").glob("*.zip"))
-            archive.write_bytes(archive.read_bytes() + b"tampered")
-            with self.assertRaisesRegex(lifecycle.ReleaseError, "hash mismatch"):
-                lifecycle.verify_recovery(output)
-
-    def test_atomic_push_rejection_leaves_both_remote_refs_unchanged(self):
-        with self.repository() as directory:
-            identity, output = self.prepared(directory)
-            hook = directory / "remote.git/hooks/pre-receive"
-            hook.write_text("#!/bin/sh\nwhile read old new ref; do\ncase $ref in refs/tags/*) exit 1;; esac\ndone\n")
-            hook.chmod(0o700)
-            with patch.object(lifecycle, "releases", return_value=[]), \
-                    patch.object(lifecycle.check_blockers, "check", return_value=0):
-                with self.assertRaises(lifecycle.ReleaseError):
-                    lifecycle.publish(output, "owner/repo")
-            self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": identity["baseline"]})
-
-    def test_draft_first_publication_and_upload_failures(self):
-        for failure in ("upload", "replaced", "digest", "blocker", "api", None):
-            with self.subTest(failure=failure), self.repository() as directory:
-                identity, output = self.prepared(directory)
-                lifecycle.git("-c", "tag.gpgSign=false", "-c", "user.name=Local",
-                              "-c", "user.email=local@example.invalid", "tag", "-a", "unrelated-local-tag",
-                              identity["baseline"], "-m", "Unrelated local tag")
-                lifecycle.git("config", "push.followTags", "true")
-                events = []
-                uploaded_to = []
-                real_command = lifecycle.command
-                def command(args, **kwargs):
-                    if args[0] != "gh":
-                        return real_command(args, **kwargs)
-                    events.append(args)
-                    if args[:2] == ["gh", "api"] and "--input" in args:
-                        url = next(arg for arg in args if arg.startswith("https://uploads.github.com/"))
-                        self.assertIn("/releases/123/assets?name=", url)
-                        self.assertIn("Content-Type: application/octet-stream", args)
-                        self.assertIn(f"Content-Length: {Path(args[args.index('--input') + 1]).stat().st_size}", args)
-                        self.assertEqual(Path(args[args.index("--input") + 1]).name, url.split("?name=")[1])
-                        if failure == "upload":
-                            raise lifecycle.ReleaseError("Pinned upload failed")
-                        uploaded_to.append(123)
-                    return b""
-                def api(repository, endpoint, *args, **kwargs):
-                    events.append([endpoint, *args])
-                    if endpoint == "releases/123" and not args:
-                        published = any("PATCH" in row for row in events)
-                        return {"id": 456 if failure == "replaced" else 123,
-                                "tag_name": identity["tag"], "draft": not published,
-                                "immutable": published, "prerelease": False}
-                    if endpoint.endswith("assets?per_page=100"):
-                        if failure == "api":
-                            raise lifecycle.ReleaseError("API unavailable")
-                        return [[{"name": p.name, "size": p.stat().st_size, "state": "uploaded",
-                                  "digest": "sha256:" + ("0" * 64 if failure == "digest" else lifecycle.digest(p))}
-                                 for p in (output / "assets").iterdir()]]
-                    return {}
-                def release_listing(repository):
-                    if any("create" in row for row in events):
-                        return [{"id": 123, "tag_name": identity["tag"], "draft": True, "prerelease": False}]
-                    return []
-                with patch.object(lifecycle, "command", side_effect=command), \
-                        patch.object(lifecycle, "api", side_effect=api), \
-                        patch.object(lifecycle, "releases", side_effect=release_listing), \
-                        patch.object(lifecycle.check_blockers, "check", side_effect=[0, 1 if failure == "blocker" else 0]):
-                    if failure == "replaced":
-                        with self.assertRaisesRegex(lifecycle.ReleaseError, "Unexpected draft release"):
-                            lifecycle.publish(output, "owner/repo")
-                    elif failure:
-                        with self.assertRaises(lifecycle.ReleaseError):
-                            lifecycle.publish(output, "owner/repo")
-                    else:
-                        lifecycle.publish(output, "owner/repo")
-                self.assertEqual(lifecycle.remote_refs(), {"refs/heads/main": identity["development"],
-                                 "refs/tags/" + identity["tag"]: identity["tag_object"]})
-                self.assertIn("--draft", next(row for row in events if "create" in row))
-                self.assertEqual(any("PATCH" in row for row in events), failure is None)
-                self.assertFalse(any("--clobber" in row for row in events))
-                self.assertEqual(uploaded_to, [] if failure == "upload" else [123] * 6)
-
 
 class ValidationTests(unittest.TestCase):
     def test_validation_rejects_signing_credentials_before_children(self):
@@ -533,38 +239,26 @@ class ValidationTests(unittest.TestCase):
                 validate.validate("plan.json", "candidate", "evidence.json")
             child.assert_not_called()
 
-    def test_workflows_share_candidate_and_gate_publication_once(self):
-        candidate = (ROOT / ".github/workflows/release-candidate.yml").read_text()
-        package, validation = candidate.split("  validate:\n", 1)
-        self.assertIn("Package candidate before testing", package)
-        self.assertNotIn("make test", package)
-        self.assertIn("Download exact candidate", validation)
-        self.assertIn('--candidate "$RUNNER_TEMP/release-candidate"', validation)
-        self.assertIn("Retain successful test evidence", validation)
-        self.assertNotIn("secrets.", candidate)
-        self.assertNotIn("environment: release", candidate)
-        for dry in (False, True):
-            workflow = (ROOT / (".github/workflows/release" + ("-dry-run" if dry else "") + ".yml")).read_text()
-            self.assertNotIn("skip-tests:", workflow)
-            self.assertNotIn("  push:", workflow)
-            self.assertIn("        default: ''", workflow)
-            self.assertIn("concurrency:\n  group: repository-release\n  cancel-in-progress: false", workflow)
-            self.assertIn("uses: ./.github/workflows/release-candidate.yml", workflow)
-            self.assertIn("check-blockers: " + ("false" if dry else "true"), workflow)
-            if dry:
-                self.assertNotIn("secrets.", workflow)
-                self.assertNotIn("environment: release", workflow)
-                self.assertNotIn("lifecycle.py publish", workflow)
-            else:
-                self.assertEqual(workflow.count("environment: release"), 1)
-                self.assertIn("    needs: candidate", workflow)
-                self.assertIn("      contents: write", workflow)
-                self.assertIn("github-token: ${{ github.token }}", workflow)
-                self.assertIn("Download tested candidate", workflow)
-                self.assertIn("Download successful test evidence", workflow)
-                self.assertLess(workflow.index("Retain exact recovery"), workflow.index("Atomically push"))
-                for removed in ("RELEASE_APP_", "RULESET_ID", "readiness-token", "readiness.py"):
-                    self.assertNotIn(removed, workflow)
+    def test_native_queue_separates_validation_from_credentials_and_publication(self):
+        queue = (ROOT / ".github/workflows/release-queue.yml").read_text()
+        publish = (ROOT / ".github/workflows/release-publish.yml").read_text()
+        self.assertIn("  merge_group:", queue)
+        self.assertNotIn("workflow_dispatch:", queue)
+        self.assertNotIn("secrets.", queue)
+        self.assertNotIn("environment: release", queue)
+        self.assertIn("name: Release queue validation", queue)
+        self.assertIn("  pull_request_target:", publish)
+        self.assertIn("types: [closed]", publish)
+        self.assertNotIn("workflow_run:", publish)
+        self.assertIn("queue: max", publish)
+        self.assertIn("cancel-in-progress: false", publish)
+        self.assertNotIn("make ", publish)
+        self.assertNotIn("PUBLISHER_TOKEN", publish)
+        self.assertNotIn("release-signed", publish)
+        self.assertIn("merged_pr.py publish-input", publish)
+        self.assertIn("publication.py publish", publish)
+        for obsolete in ("release.yml", "release-dry-run.yml", "release-candidate.yml"):
+            self.assertFalse((ROOT / ".github/workflows" / obsolete).exists())
 
 
 if __name__ == "__main__":

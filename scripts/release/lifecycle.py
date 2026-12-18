@@ -13,27 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Stable release planning, signed history, source assets and draft-first publication.
+"""Source archives, exact tree verification and local validation evidence."""
 
-Only launch-revision copies of this module and signing.py run with credentials.
-No build files, hooks, filters or executables from the selected tree are executed.
-"""
-
-import argparse
 import gzip
 import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import shutil
 import subprocess
-import sys
 import tarfile
 import tempfile
 import zipfile
 
-import check_blockers
 import signing
 
 STABLE = r"(0|[1-9][0-9]*)[.](0|[1-9][0-9]*)[.](0|[1-9][0-9]*)"
@@ -76,11 +68,6 @@ def version(value):
     return tuple(map(int, value.split(".")))
 
 
-def next_version(value):
-    major, minor, patch = version(value)
-    return f"{major}.{minor}.{patch + 1}-SNAPSHOT"
-
-
 def version_tree(baseline, value):
     require(re.fullmatch(OID, baseline), "Invalid baseline object")
     # A private index changes only VERSION and leaves the checkout/index untouched.
@@ -112,39 +99,6 @@ def releases(repository):
     return rows
 
 
-def available(plan, repository):
-    refs = remote_refs()
-    require(refs.get("refs/heads/main") == plan["baseline"], "Remote main advanced; start a new validation")
-    require("refs/tags/" + plan["tag"] not in refs, "Release tag already exists")
-    require(not any(row["tag_name"] == plan["tag"] for row in releases(repository)),
-            "Release or draft already exists; use manual recovery")
-
-
-def plan_release(override="", baseline=None):
-    require(os.environ.get("GITHUB_REF") == "refs/heads/main",
-            "Releases must be dispatched from main")
-    baseline = baseline or oid("HEAD")
-    require(re.fullmatch(OID, baseline) and oid(baseline + "^{commit}") == baseline, "Invalid baseline")
-    source = git("show", baseline + ":VERSION").decode().removesuffix("\n")
-    numeric = source.removesuffix("-SNAPSHOT")
-    minimum = version(numeric)
-    # The dispatch UI accepts a v-prefixed input; CMake
-    # and source archive versions remain numeric. Keep numeric internal callers.
-    if override:
-        selected = override.removeprefix("v")
-    else:
-        stable = [tuple(map(int, match.groups())) for tag in git("tag", "--list").decode().splitlines()
-                  if (match := re.fullmatch("v" + STABLE, tag))]
-        require(bool(stable), "Cannot select the next patch: no stable root version tag exists; provide release-version")
-        major, minor, patch = max(stable)
-        selected = f"{major}.{minor}.{patch + 1}"
-    require(version(selected) >= minimum, "Release version is below VERSION")
-    require(not git("for-each-ref", "--format=%(refname)", "refs/tags/v" + selected).strip(),
-            "Release tag already exists locally")
-    return {"baseline": baseline, "version": selected, "tag": "v" + selected,
-            "tree": version_tree(baseline, selected)}
-
-
 def validate_plan(plan):
     require(isinstance(plan, dict) and set(plan) == {"baseline", "version", "tag", "tree"}, "Invalid release plan")
     version(plan["version"])
@@ -167,42 +121,6 @@ def read_plan(path):
     return validate_plan(json.loads(Path(path).read_text()))
 
 
-def prepare(plan, output, candidate, evidence):
-    validate_plan(plan)
-    archives = verify_candidate(plan, candidate)
-    verify_evidence(plan, candidate, evidence, current_run=True)
-    require(oid("HEAD") == plan["baseline"], "Checkout differs from validated baseline")
-    require(not git("status", "--porcelain", "--untracked-files=no").strip(), "Tracked checkout changes are not allowed")
-    require(not git("for-each-ref", "--format=%(refname)", "refs/tags/" + plan["tag"]).strip(),
-            "Release tag already exists locally; use manual recovery")
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
-    release = git("commit-tree", "-S", plan["tree"], "-p", plan["baseline"], "-m",
-                  "Release " + plan["version"]).decode().strip()
-    git("tag", "-s", "-m", "Release " + plan["version"], plan["tag"], release)
-    development = git("commit-tree", "-S", version_tree(release, next_version(plan["version"])),
-                      "-p", release, "-m", "Begin " + next_version(plan["version"])).decode().strip()
-    git("update-ref", "refs/release/development", development)
-    identity = {**plan, "release": release, "development": development,
-                "tag_object": oid("refs/tags/" + plan["tag"])}
-    verify_history(identity)
-    assets = output / "assets"
-    assets.mkdir()
-    archives = [Path(shutil.copyfile(path, assets / path.name)) for path in archives]
-    sums = assets / "SHA256SUMS"
-    sums.write_text("".join(f"{digest(path)}  {path.name}\n" for path in archives))
-    signing.sign_files([*archives, sums], os.environ)
-    shutil.copyfile(evidence, output / "test-evidence.json")
-    git("bundle", "create", str((output / "history.bundle").resolve()),
-        "refs/release/development", "refs/tags/" + plan["tag"])
-    manifest = {"identity": identity, "sha256": {
-        str(p.relative_to(output)): digest(p) for p in [output / "history.bundle", output / "test-evidence.json",
-                                                     *sorted(assets.iterdir())]}}
-    write_json(output / "manifest.json", manifest)
-    signing.sign_files([output / "manifest.json"], os.environ)
-    return identity
-
-
 def preview(plan, output):
     """Package the validated unsigned tree without signing, refs or publication."""
     validate_plan(plan)
@@ -222,39 +140,6 @@ def preview(plan, output):
     if os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as stream:
             stream.write(summary)
-
-
-def prepare_signed(plan, output, repository, candidate, evidence):
-    available(plan, repository)
-    # Verify downloaded inputs before exposing signing credentials.
-    verify_candidate(plan, candidate)
-    verify_evidence(plan, candidate, evidence, current_run=True)
-    with signing.signing_session() as env, signing.session_signals():
-        # commit-tree/Git GPG wrapper inherit only this scoped environment.
-        previous = dict(os.environ)
-        try:
-            os.environ.clear()
-            os.environ.update(env)
-            prepare(plan, output, candidate, evidence)
-        finally:
-            os.environ.clear()
-            os.environ.update(previous)
-
-
-def verify_history(identity):
-    plan = {k: identity[k] for k in ("baseline", "version", "tag", "tree")}
-    validate_plan(plan)
-    for key, parent, expected_tree in (
-            ("release", plan["baseline"], plan["tree"]),
-            ("development", identity["release"], version_tree(identity["release"], next_version(plan["version"])))):
-        commit = identity[key]
-        require(isinstance(commit, str) and re.fullmatch(OID, commit), "Invalid prepared commit")
-        require(git("show", "-s", "--format=%P", commit).decode().strip() == parent,
-                "Prepared history has unexpected parents")
-        require(oid(commit + "^{tree}") == expected_tree, "Prepared commit changes files beyond VERSION")
-        signing.verify_commit(commit)
-    require(oid("refs/tags/" + plan["tag"]) == identity["tag_object"], "Prepared tag object changed")
-    signing.verify_tag(plan["tag"], identity["release"])
 
 
 def digest(path):
@@ -373,147 +258,5 @@ def verify_file(path):
         signing.verify_status(signing.gpg("--status-fd", "1", "--verify", str(path) + ".asc", path, env=env))
 
 
-def verify_recovery(output):
-    output = Path(output)
-    verify_file(output / "manifest.json")
-    manifest = json.loads((output / "manifest.json").read_text())
-    identity = manifest["identity"]
-    verify_history(identity)
-    names = asset_names(identity["version"])
-    expected = {"history.bundle", "test-evidence.json", *("assets/" + name for name in names)}
-    require(set(manifest["sha256"]) == expected, "Recovery manifest has unexpected files")
-    require({p.name for p in (output / "assets").iterdir()} == names, "Expected exactly six public assets")
-    for name, sha in manifest["sha256"].items():
-        require(digest(output / name) == sha, "Recovery file hash mismatch")
-    git("bundle", "verify", str((output / "history.bundle").resolve()))
-    heads = dict((name, obj) for obj, name in (line.split() for line in
-                 git("bundle", "list-heads", str((output / "history.bundle").resolve())).decode().splitlines()))
-    require(heads == {"refs/release/development": identity["development"],
-                      "refs/tags/" + identity["tag"]: identity["tag_object"]}, "Bundle refs differ from manifest")
-    assets = output / "assets"
-    for name in names:
-        if not name.endswith(".asc"):
-            verify_file(assets / name)
-    archives = [assets / ("alternator-client-cpp-" + identity["version"] + suffix) for suffix in (".tar.gz", ".zip")]
-    require((assets / "SHA256SUMS").read_text() == "".join(f"{digest(p)}  {p.name}\n" for p in archives),
-            "Checksum file mismatch")
-    for archive in archives:
-        verify_archive(archive, identity["release"], identity["version"])
-    verify_evidence({k: identity[k] for k in ("baseline", "version", "tag", "tree")},
-                    assets, output / "test-evidence.json")
-    return identity
-
-
-def publish(output, repository):
-    identity = verify_recovery(output)
-    available(identity, repository)
-    require(check_blockers.check(repository) == 0, "Open release blockers")
-    # Both refs succeed together or neither does; never force or follow unrelated tags.
-    git("push", "--atomic", "--no-follow-tags", "origin", identity["development"] + ":refs/heads/main",
-        "refs/tags/" + identity["tag"] + ":refs/tags/" + identity["tag"])
-    require_remote(identity)
-    require(not any(row["tag_name"] == identity["tag"] for row in releases(repository)),
-            "Release or draft appeared after push; use manual recovery")
-    command(["gh", "release", "create", identity["tag"], "--repo", repository, "--draft",
-             "--generate-notes", "--title", identity["tag"], "--verify-tag"], operation="GitHub draft creation")
-    # Tag lookup is documented for published releases. Locate the new draft in
-    # the authenticated release listing and pin its ID for every subsequent API call.
-    drafts = [row for row in releases(repository) if row["tag_name"] == identity["tag"]]
-    require(len(drafts) == 1, "Cannot uniquely identify the new release draft")
-    release = drafts[0]
-    require(release.get("draft") is True and release.get("prerelease") is False
-            and type(release.get("id")) is int, "Unexpected draft release")
-    release_id = release["id"]
-    assets = Path(output) / "assets"
-    for name in sorted(asset_names(identity["version"])):
-        command(["gh", "api", "--method", "POST", "--header", "Content-Type: application/octet-stream",
-                 "--header", f"Content-Length: {(assets / name).stat().st_size}",
-                 f"https://uploads.github.com/repos/{repository}/releases/{release_id}/assets?name={name}",
-                 "--input", str(assets / name)], operation="GitHub asset upload")
-    release = api(repository, f"releases/{release_id}", operation="GitHub draft validation")
-    require(release.get("draft") is True and release.get("tag_name") == identity["tag"]
-            and release.get("prerelease") is False and release.get("id") == release_id,
-            "Unexpected draft release")
-    remote_assets = api(repository, f"releases/{release_id}/assets?per_page=100", "--paginate", "--slurp",
-                        operation="GitHub asset validation")
-    require(isinstance(remote_assets, list) and all(isinstance(p, list) for p in remote_assets), "Invalid asset response")
-    rows = [row for page in remote_assets for row in page]
-    names = asset_names(identity["version"])
-    require(len(rows) == 6 and {row.get("name") for row in rows} == names, "Uploaded assets differ")
-    for row in rows:
-        path = assets / row["name"]
-        require(row.get("state") == "uploaded" and row.get("size") == path.stat().st_size
-                and row.get("digest") == "sha256:" + digest(path), "Uploaded asset verification failed")
-    require(check_blockers.check(repository) == 0, "Open release blockers")
-    require_remote(identity)
-    api(repository, f"releases/{release_id}", "--method", "PATCH", "-F", "draft=false",
-        operation="GitHub release publication")
-    published = api(repository, f"releases/{release_id}", operation="GitHub publication validation")
-    require(published.get("id") == release_id and published.get("tag_name") == identity["tag"]
-            and published.get("draft") is False and published.get("immutable") is True,
-            "Publication state uncertain; inspect GitHub before manual recovery")
-
-
-def require_remote(identity):
-    refs = remote_refs()
-    require(refs.get("refs/heads/main") == identity["development"]
-            and refs.get("refs/tags/" + identity["tag"]) == identity["tag_object"], "Published refs changed")
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    stages = parser.add_subparsers(dest="operation", required=True)
-    for operation in ("plan", "materialize", "recheck", "preview", "prepare", "verify", "publish"):
-        stage = stages.add_parser(operation)
-        if operation in ("plan", "materialize", "recheck", "preview", "prepare"):
-            stage.add_argument("--plan", required=True)
-        if operation in ("preview", "prepare", "verify", "publish"):
-            stage.add_argument("--output", required=True)
-        if operation in ("plan", "recheck", "prepare", "publish"):
-            stage.add_argument("--repo", default=os.environ.get("GITHUB_REPOSITORY", "scylladb/alternator-client-cpp"))
-        if operation == "plan":
-            stage.add_argument("--version", default="")
-            stage.add_argument("--baseline", required=True)
-            stage.add_argument("--tree")
-        if operation == "prepare":
-            stage.add_argument("--candidate", required=True)
-            stage.add_argument("--evidence", required=True)
-    args = parser.parse_args()
-    try:
-        if args.operation == "plan":
-            plan = plan_release(args.version, args.baseline)
-            if args.tree:
-                require(plan["tree"] == args.tree, "Validated release tree changed")
-            available(plan, args.repo)
-            Path(args.plan).parent.mkdir(parents=True, exist_ok=True)
-            write_json(args.plan, plan)
-            for key in ("baseline", "version", "tree"):
-                print(f"{key}={plan[key]}")
-        elif args.operation in ("materialize", "recheck", "preview", "prepare"):
-            plan = read_plan(args.plan)
-            if args.operation == "materialize":
-                require(oid("HEAD") == plan["baseline"] and not git("status", "--porcelain").strip(),
-                        "Materialization requires a clean baseline checkout and an external plan")
-                git("read-tree", "--reset", "-u", plan["tree"])
-            elif args.operation == "preview":
-                preview(plan, args.output)
-            elif args.operation == "recheck":
-                available(plan, args.repo)
-            else:
-                prepare_signed(plan, args.output, args.repo, args.candidate, args.evidence)
-        elif args.operation == "verify":
-            verify_recovery(args.output)
-        else:
-            publish(args.output, args.repo)
-        return 0
-    except (ReleaseError, signing.SigningError) as error:
-        print(str(error), file=sys.stderr)
-        return 1
-    except Exception as error:
-        print(f"Release lifecycle {args.operation} failed ({type(error).__name__}); values withheld. "
-              "Do not rerun after remote changes; follow recovery instructions.", file=sys.stderr)
-        return 1
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit("Use publication.py through the merged release PR workflow")

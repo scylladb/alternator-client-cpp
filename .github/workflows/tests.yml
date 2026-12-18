@@ -18,6 +18,12 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  workflow_call:
+    inputs:
+      target_commit:
+        type: string
+        required: false
+        default: ""
   workflow_dispatch:
 
 defaults:
@@ -41,7 +47,8 @@ jobs:
       - name: Checkout source
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ inputs.target_commit || github.sha }}
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Preserve trusted command guard
@@ -97,3 +104,14 @@ jobs:
           name: validation-logs-${{ github.job }}
           path: ${{ runner.temp }}/release-logs/**/*.log
           if-no-files-found: ignore
+
+  queue-gate:
+    name: Release queue validation
+    needs: test
+    if: always() && github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require PR checks before optional queue entry
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success

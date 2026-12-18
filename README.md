@@ -16,49 +16,38 @@ The core target requires C++17. The default discovery HTTP client uses libcurl w
 ## Source releases
 
 Stable releases are available on [GitHub Releases](https://github.com/scylladb/alternator-client-cpp/releases).
-Download `alternator-client-cpp-X.Y.Z.tar.gz` or `.zip`, their detached `.asc`
-signatures, and `SHA256SUMS` with its signature from the published release.
-Actions candidate and dry-run artifacts are unsigned rehearsal material. Use assets from a
-published release for production; a valid signature alone does not establish publication. Both archives extract into
-`alternator-client-cpp-X.Y.Z/` and include source, build files and licenses.
-Verify the public certificate fingerprint from a trusted reviewed revision using
-[the signing guide](scripts/release/SIGNING.md#signing-certificate-and-isolation), then:
+Each release has a signed annotated `vX.Y.Z` tag, a signed source commit, generated
+release notes, and GitHub's source `.tar.gz` and `.zip` downloads. Release source
+includes the build files and licenses. There are no separately uploaded archives
+or detached archive signatures.
+
+To verify and build the release, obtain `publisher.asc` from a trusted reviewed
+revision, check its fingerprint against [the signing guide](scripts/release/SIGNING.md#signing-certificate-and-isolation),
+and verify the Git objects in a clean clone:
 
 ```sh
-(
-set -eu
-GNUPGHOME=$(mktemp -d)
-export GNUPGHOME
-trap 'rm -rf "$GNUPGHOME"' EXIT
-trap 'exit 1' HUP INT TERM
-gpg --batch --import /path/to/reviewed/publisher.asc
-for asset in SHA256SUMS alternator-client-cpp-X.Y.Z.tar.gz alternator-client-cpp-X.Y.Z.zip; do
-    gpg --batch --no-auto-key-retrieve --no-auto-key-import --auto-key-locate clear \
-        --status-fd 1 --verify "$asset.asc" "$asset" > "$GNUPGHOME/status"
-    awk '$1 == "[GNUPG:]" {
-             if ($2 == "GOODSIG" && $3 == "BA5DD9E6771F70D5") good++
-             if ($2 == "VALIDSIG" && $3 == "15F46DE2ED437CB62E4C6F4BBA5DD9E6771F70D5" &&
-                 $12 == "04E63A9B9DC6BCE2BA182CBFB1F1949F8B9A0FC6") valid++
-             if ($2 ~ /^(BADSIG|ERRSIG|EXPSIG|EXPKEYSIG|REVKEYSIG|KEYREVOKED|KEYEXPIRED|SIGEXPIRED|FAILURE|ERROR)$/) bad = 1
-         }
-         END { exit !(good == 1 && valid == 1 && !bad) }' "$GNUPGHOME/status"
-done
-sha256sum --check SHA256SUMS
-tar -xzf alternator-client-cpp-X.Y.Z.tar.gz
-cmake -S alternator-client-cpp-X.Y.Z -B build -DALTERNATOR_CLIENT_CPP_BUILD_TESTS=OFF
+gpg --import /path/to/reviewed/publisher.asc
+git clone https://github.com/scylladb/alternator-client-cpp.git
+cd alternator-client-cpp
+python3 scripts/release/signing.py verify-tag vX.Y.Z
+python3 scripts/release/signing.py verify-commit 'vX.Y.Z^{commit}'
+git checkout --detach vX.Y.Z
+cmake -S . -B build -DALTERNATOR_CLIENT_CPP_BUILD_TESTS=OFF
 cmake --build build --parallel
 cmake --install build --prefix /your/install/prefix
-)
 ```
 
-Download both archive formats when checking the complete checksum file. Consumers
-use `find_package(scylladb-alternator-client-cpp CONFIG REQUIRED)` and link
-`ScyllaDB::alternator_client_cpp`, or `ScyllaDB::alternator_client_cpp_aws` when the
-DynamoDB AWS SDK was available at build time. Set `CMAKE_PREFIX_PATH` to the
-installation prefix and AWS SDK prefix as needed. `VERSION` supplies the full
-runtime/user-agent version; CMake package compatibility uses its numeric portion.
-See [release operation and recovery](scripts/release/SIGNING.md) for the manual
-Release and Release dry run workflows.
+The verifier uses the repository's committed certificate and requires the exact
+publisher signing subkey. Check that certificate against your trusted copy before
+running the helper. GitHub source downloads are generated from the tagged tree;
+verify the Git tag and commit when signature verification is required.
+
+Consumers use `find_package(scylladb-alternator-client-cpp CONFIG REQUIRED)` and
+link `ScyllaDB::alternator_client_cpp`, or `ScyllaDB::alternator_client_cpp_aws`
+when the DynamoDB AWS SDK was available at build time. Set `CMAKE_PREFIX_PATH`
+to the installation prefix and AWS SDK prefix as needed. `VERSION` supplies the
+full runtime/user-agent version; CMake package compatibility uses its numeric
+portion. See [release operation and recovery](scripts/release/README.md).
 
 ## Connecting to a cluster
 
