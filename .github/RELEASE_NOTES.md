@@ -11,10 +11,12 @@ It runs on PR open, push, reopen, edit and close, and accepts a manual
 configuration run under `pull_request_target`; PR code is never executed.
 
 [labeler.yml](labeler.yml) defines the single union of support paths. Every file
-must match: docs, tests, the root README, signing documentation, explicitly named
-CI/classification files and development configuration qualify. Runtime sources,
-headers, CMake files, VERSION, Makefile, release tooling and publication workflows,
-unknown paths and mixed changes stay visible. Previous rename paths must qualify
+must match: docs, tests, the root README, third-party notices, signing documentation,
+the named release-tool tests, every `.github/**` path and development configuration
+qualify. This includes release configuration and publication workflows: changes
+confined to those paths can be omitted from generated notes. Runtime sources,
+headers, CMake files, VERSION, Makefile, release tooling, unknown paths and mixed
+changes stay visible. Previous rename paths must qualify
 too, so moving runtime source into a test directory cannot hide its removal.
 
 The guard verifies PR identity, complete paginated file metadata, stable head/base

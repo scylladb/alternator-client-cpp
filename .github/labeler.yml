@@ -16,4 +16,4 @@
 omit-from-release-notes:
   - changed-files:
       - all-globs-to-all-files:
-          - '{.github/RELEASE_NOTES.md,.github/labeler.yml,.github/scripts/release-notes-guard.cjs,.github/tests/**,.github/package.json,.github/package-lock.json,.github/workflows/tests.yml,.github/workflows/label-release-notes.yml,docs/**,test/**,tests/**,README.md,scripts/release/SIGNING.md,.gitignore,.editorconfig,.clang-format,.clang-tidy,.hawkeye.toml,renovate.json}'
+          - '{.github/**,docs/**,test/**,tests/**,README.md,THIRD_PARTY_NOTICES.md,scripts/release/SIGNING.md,scripts/release/test_signing.py,scripts/release/test_guard.py,scripts/release/test_blockers.py,.gitignore,.editorconfig,.clang-format,.clang-tidy,.hawkeye.toml,renovate.json,licenserc.toml,license-header.txt}'
