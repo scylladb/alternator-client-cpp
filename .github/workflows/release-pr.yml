@@ -1,0 +1,60 @@
+# Copyright ScyllaDB, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Release PR
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+    branches: [main]
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: release-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  candidate:
+    if: startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.candidate.outputs.version }}
+      target: ${{ steps.candidate.outputs.target }}
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate version-only PR using trusted base helpers
+        id: candidate
+        run: python3 scripts/release/native_queue.py pr
+  checks:
+    needs: candidate
+    uses: ./.github/workflows/release-checks.yml
+    with:
+      version: ${{ needs.candidate.outputs.version }}
+      target: ${{ needs.candidate.outputs.target }}
+  validation:
+    name: Release PR validation
+    needs: [candidate, checks]
+    if: always() && startsWith(github.head_ref, 'release/')
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          CANDIDATE: ${{ needs.candidate.result }}
+          CHECKS: ${{ needs.checks.result }}
+        run: |
+          test "$CANDIDATE" = success
+          test "$CHECKS" = success
