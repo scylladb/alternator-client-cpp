@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include "tls_test_server.h"
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
 #include <zlib.h>
 
@@ -693,5 +694,41 @@ TEST(HttpClient, CanDisableDiscoveryConnectionReuseWithCurl) {
     EXPECT_EQ(server.AcceptCount(), 2);
 #else
     GTEST_SKIP() << "libcurl support is not enabled";
+#endif
+}
+
+TEST(HttpClient, VerifiesTlsHostnameWithCustomCa) {
+#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL && SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
+    for (const bool matches : {true, false}) {
+        LocalTlsServer server;
+        detail::Config config;
+        config.scheme = Scheme::Https;
+        config.tls.trust = TlsTrust::ca_file(server.CaFile());
+        config.request_timeout = std::chrono::seconds{5};
+        auto client = detail::NewCurlHttpClient(config);
+        const auto url = Url("https", matches ? "localhost" : "127.0.0.1", server.Port())
+            .with_path_and_query("/localnodes");
+        if (matches) {
+            EXPECT_EQ(client.get(url).status_code, 200);
+        } else {
+            EXPECT_THROW(client.get(url), std::runtime_error);
+        }
+    }
+#else
+    GTEST_SKIP() << "libcurl and OpenSSL are required";
+#endif
+}
+
+TEST(HttpClient, ExplicitInsecureTlsSkipsHostnameVerification) {
+#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL && SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
+    LocalTlsServer server;
+    detail::Config config;
+    config.scheme = Scheme::Https;
+    config.tls.trust = TlsTrust::insecure();
+    config.request_timeout = std::chrono::seconds{5};
+    auto client = detail::NewCurlHttpClient(config);
+    EXPECT_EQ(client.get(Url("https", "127.0.0.1", server.Port())).status_code, 200);
+#else
+    GTEST_SKIP() << "libcurl and OpenSSL are required";
 #endif
 }
