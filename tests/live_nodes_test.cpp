@@ -1408,36 +1408,41 @@ TEST(AlternatorLiveNodes, RecoveryRefreshReturnsToOriginalDnsEntrypoint) {
     // HttpClient's real multi-address fallback is covered by the
     // DualStackDnsFallsBackToReachable tests. This test verifies that recovery
     // sends the original logical hostname through that same client again.
-    Config cfg;
-    cfg.scheme = "http";
+    detail::Config cfg;
+    cfg.scheme = Scheme::Http;
     cfg.port = 8043;
-    cfg.nodes_list_update_period = std::chrono::milliseconds{0};
-    cfg.idle_nodes_list_update_period = std::chrono::milliseconds{0};
-    cfg.node_health.down_node_probe_period = std::chrono::milliseconds{0};
+    cfg.discovery.active_interval = std::chrono::milliseconds{0};
+    cfg.discovery.idle_interval = std::chrono::milliseconds{0};
+    cfg.node_health.down_node_probe_period = std::nullopt;
 
     std::vector<std::string> requested_hosts;
     std::size_t refresh_index = 0;
     auto http = std::make_shared<FakeHttpClient>([&](const Url& url) {
         requested_hosts.push_back(url.host);
+        if (url.host != "entrypoint.test") {
+            throw std::runtime_error("learned node unavailable");
+        }
         const auto body = refresh_index++ == 0
             ? R"(["learned-old.local"])"
             : R"(["learned-new.local"])";
         return HttpResponse{200, body};
     });
 
-    AlternatorLiveNodes nodes({"entrypoint.test"}, cfg, http);
-    nodes.UpdateLiveNodes();
-    const Url learned_old(cfg.scheme, "learned-old.local", cfg.port);
-    EXPECT_EQ(nodes.GetNodes(), std::vector<Url>({learned_old}));
+    auto nodes = detail::NewLiveNodes({"entrypoint.test"}, cfg, http);
+    nodes.update_live_nodes();
+    const Url learned_old("http", "learned-old.local", cfg.port);
+    EXPECT_EQ(nodes.live_nodes(), std::vector<Url>({learned_old}));
 
-    nodes.ReportNodeResult(learned_old, NodeHealthObservation::ConnectionFailure);
-    EXPECT_TRUE(nodes.GetActiveNodes().empty());
-    nodes.UpdateLiveNodes();
+    nodes.report_node_result(learned_old, NodeHealthObservation::ConnectionFailure);
+    EXPECT_TRUE(nodes.active_nodes().empty());
+    nodes.update_live_nodes();
 
+    // Cluster discovery visits both the configured entrypoint and the learned peer.
+    std::sort(requested_hosts.begin(), requested_hosts.end());
     EXPECT_EQ(
         requested_hosts,
-        std::vector<std::string>({"entrypoint.test", "entrypoint.test"}));
-    EXPECT_EQ(Hosts(nodes.GetNodes()), std::vector<std::string>({"learned-new.local"}));
+        std::vector<std::string>({"entrypoint.test", "entrypoint.test", "learned-old.local"}));
+    EXPECT_EQ(Hosts(nodes.live_nodes()), std::vector<std::string>({"learned-new.local"}));
 }
 
 TEST(AlternatorLiveNodes, IPv6LiteralDiscoversIPv6NodeRecords) {
