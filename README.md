@@ -458,12 +458,15 @@ client, and a missing file fails those connections. The AWS adapter applies the 
 and session cache through its own subclass of the SDK's curl HTTP client, so it
 requires the libcurl development package.
 
-The client does not check the server's host name, only that its certificate
-chains to a trusted CA. It connects to the IP addresses that discovery returns,
-and certificates are usually issued for DNS names, so the check would reject
-every discovered node. Any certificate signed by a trusted CA is therefore
-accepted for any node: trust a CA that signs only your cluster's certificates
-(`TlsTrust::ca_file(...)` or `ca_pem(...)`) rather than the system store.
+HTTPS connections verify both the certificate chain and the server's host name
+by default, for discovery and DynamoDB requests. `TlsConfig::defaults()` uses the
+system CA store; `TlsTrust::ca_file(...)` and `ca_pem(...)` configure a private CA.
+
+This changes the previous behavior, which skipped host name verification.
+Certificates must cover the DNS names or IP addresses used for seed and discovered
+nodes. If discovery returns IP addresses, those addresses must appear in the
+certificate's subject alternative names. `TlsTrust::insecure()` explicitly disables
+both certificate and host name verification for development/testing only.
 
 ## Migrating the previous API
 

@@ -75,10 +75,8 @@ bool CurlSupportsPemBlobs() {
 }
 
 void ApplyClientTlsOptions(CURL* curl, const Config& config) {
-    // Discovery returns node IP addresses, and certificates are usually issued
-    // for DNS names, so the host name check would reject them. The certificate
-    // chain is still verified unless TlsTrust::insecure() turns it off.
-    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
+    // Validate the logical host for both discovery and DynamoDB requests.
+    curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, config.tls.trust.verifies_peer() ? 2L : 0L);
     curl_easy_setopt(curl, CURLOPT_SSLVERSION,
                      config.tls.min_version == TlsVersion::Tls1_3 ? CURL_SSLVERSION_TLSv1_3 : CURL_SSLVERSION_TLSv1_2);
     curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, config.tls.session_cache.is_enabled() ? 1L : 0L);

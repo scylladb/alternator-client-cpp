@@ -48,9 +48,9 @@ std::ostream& operator<<(std::ostream& out, TlsVersion version);
 
 // How the server certificate is verified; cheap to copy.
 //
-// The host name is not checked: the client connects to the IP addresses
-// discovery returns, which certificates issued for DNS names do not list. Any
-// certificate that chains to a trusted CA is accepted for any node.
+// Verifies both the certificate chain and the host name, unless insecure()
+// is selected. Certificates must cover the DNS names or IP addresses used for
+// seed and discovered nodes.
 //
 // Files are opened by libcurl for every new connection, not by the
 // configuration: a replaced file is picked up without building a new client,

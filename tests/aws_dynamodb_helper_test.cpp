@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include <gtest/gtest.h>
+#include "tls_test_server.h"
 #if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_ZLIB
 #include <zlib.h>
 
@@ -2458,4 +2459,25 @@ TEST(AlternatorClient, DynamoDBRequestsUseTheConfiguredClientCertificate) {
     ASSERT_FALSE(outcome.IsSuccess());
     const std::string message = outcome.GetError().GetMessage().c_str();
     EXPECT_NE(message.find("curlCode: 58"), std::string::npos) << message;
+}
+
+TEST(AlternatorClient, DynamoDBRequestsVerifyTlsHostnameWithCustomCa) {
+#if SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_CURL && SCYLLADB_ALTERNATOR_CLIENT_CPP_HAS_OPENSSL
+    for (const bool matches : {true, false}) {
+        LocalTlsServer server;
+        auto options = AlternatorClient::sdk_options();
+        AwsApiGuard api(options);
+        auto client = AlternatorClient::from_conf(AlternatorConfig::builder()
+            .seed_hosts({matches ? "localhost" : "127.0.0.1"})
+            .scheme(Scheme::Https).port(server.Port())
+            .discovery(DiscoveryConfig::disabled()).request_timeout(std::chrono::seconds{5})
+            .tls(TlsConfig::builder().trust(TlsTrust::ca_file(server.CaFile())).build())
+            .retry_policy(RetryPolicy::shared(Aws::MakeShared<Aws::Client::DefaultRetryStrategy>("test", 0, 0)))
+            .build());
+        const auto outcome = client.list_tables();
+        EXPECT_EQ(outcome.IsSuccess(), matches) << (outcome.IsSuccess() ? Aws::String("unexpected success") : outcome.GetError().GetMessage());
+    }
+#else
+    GTEST_SKIP() << "libcurl and OpenSSL are required";
+#endif
 }
