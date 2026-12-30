@@ -30,6 +30,9 @@ defaults:
   run:
     working-directory: ./
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Build lint and run tests
